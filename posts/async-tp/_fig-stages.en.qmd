@@ -1,0 +1,34 @@
+```{=html}
+<svg viewBox="0 0 680 160" width="100%" role="img" aria-labelledby="fig-stages-title" style="display:block; max-width:680px; margin:0 auto;">
+<title id="fig-stages-title">Four steps from a recipe to a trainable model; Async TP changes only the second step</title>
+<defs>
+<marker id="st-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" orient="auto"><path d="M2 1L8 5L2 9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker>
+</defs>
+<g stroke-width="1.2">
+<rect x="10" y="30" width="148" height="70" rx="8" fill="currentColor" fill-opacity="0.06" stroke="currentColor" stroke-opacity="0.5"/>
+<rect x="180" y="30" width="148" height="70" rx="8" fill="#EF9F27" fill-opacity="0.18" stroke="#EF9F27" stroke-width="2"/>
+<rect x="350" y="30" width="148" height="70" rx="8" fill="currentColor" fill-opacity="0.06" stroke="currentColor" stroke-opacity="0.5"/>
+<rect x="520" y="30" width="148" height="70" rx="8" fill="currentColor" fill-opacity="0.06" stroke="currentColor" stroke-opacity="0.5"/>
+</g>
+<g fill="currentColor" font-size="13" font-weight="bold" text-anchor="middle">
+<text x="84" y="58">① Write a recipe</text>
+<text x="254" y="58">② apply_transforms</text>
+<text x="424" y="58">③ build</text>
+<text x="594" y="58">④ _parallelize</text>
+</g>
+<g fill="currentColor" fill-opacity="0.8" font-size="13" text-anchor="middle">
+<text x="84" y="82">get the config tree</text>
+<text x="254" y="82">swap Config types</text>
+<text x="424" y="82">modules via _owner</text>
+<text x="594" y="82">shard, wrap forward</text>
+</g>
+<g stroke="currentColor" stroke-width="1.2" fill="none">
+<line x1="160" y1="65" x2="176" y2="65" marker-end="url(#st-arrow)"/>
+<line x1="330" y1="65" x2="346" y2="65" marker-end="url(#st-arrow)"/>
+<line x1="500" y1="65" x2="516" y2="65" marker-end="url(#st-arrow)"/>
+</g>
+<text x="254" y="128" fill="#EF9F27" font-size="13" font-weight="bold" text-anchor="middle">Async TP changes only this step</text>
+<path d="M356 112V118H662V112" fill="none" stroke="currentColor" stroke-opacity="0.5" stroke-width="1"/>
+<text x="509" y="140" fill="currentColor" fill-opacity="0.8" font-size="13" text-anchor="middle">Same code, but it builds different modules</text>
+</svg>
+```

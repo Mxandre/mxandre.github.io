@@ -1,0 +1,49 @@
+```{=html}
+<svg viewBox="0 0 680 190" width="100%" role="img" aria-labelledby="fig-ffn-title" style="display:block; max-width:680px; margin:0 auto;">
+<title id="fig-ffn-title">Data flow of one FFN on rank0 with sequence parallelism: all-gather at the entry, reduce-scatter at the exit, no communication in between</title>
+<defs>
+<marker id="ffn-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" orient="auto"><path d="M2 1L8 5L2 9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="ffn-arrow-comm" viewBox="0 0 10 10" refX="8" refY="5" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" orient="auto"><path d="M2 1L8 5L2 9" fill="none" stroke="#1D9E75" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker>
+</defs>
+<path d="M170 58V50H520V58" fill="none" stroke="currentColor" stroke-opacity="0.6" stroke-width="1"/>
+<text x="345" y="40" fill="currentColor" fill-opacity="0.8" font-size="14" text-anchor="middle">All tokens, features sharded: no communication here</text>
+<g stroke-width="1.2">
+<rect x="10" y="70" width="105" height="56" rx="6" fill="currentColor" fill-opacity="0.06" stroke="currentColor" stroke-opacity="0.5"/>
+<rect x="165" y="70" width="110" height="56" rx="6" fill="#7F77DD" fill-opacity="0.16" stroke="#7F77DD"/>
+<rect x="300" y="70" width="90" height="56" rx="6" fill="#7F77DD" fill-opacity="0.08" stroke="#7F77DD" stroke-opacity="0.7"/>
+<rect x="415" y="70" width="110" height="56" rx="6" fill="#7F77DD" fill-opacity="0.16" stroke="#7F77DD"/>
+<rect x="565" y="70" width="105" height="56" rx="6" fill="currentColor" fill-opacity="0.06" stroke="currentColor" stroke-opacity="0.5"/>
+</g>
+<g fill="currentColor" font-size="14" font-weight="bold" text-anchor="middle">
+<text x="62" y="92">Input x</text>
+<text x="220" y="92">w13 · Column</text>
+<text x="345" y="92">SwiGLU</text>
+<text x="470" y="92">w2 · Row</text>
+<text x="617" y="92">Output y</text>
+</g>
+<g fill="currentColor" fill-opacity="0.8" font-size="13" text-anchor="middle">
+<text x="62" y="113">[T/2, D]</text>
+<text x="220" y="113">[T, 2, F/2]</text>
+<text x="345" y="113">[T, F/2]</text>
+<text x="470" y="113">partial [T, D]</text>
+<text x="617" y="113">[T/2, D]</text>
+</g>
+<g stroke="#1D9E75" stroke-width="2" fill="none">
+<line x1="117" y1="98" x2="161" y2="98" marker-end="url(#ffn-arrow-comm)"/>
+<line x1="527" y1="98" x2="561" y2="98" marker-end="url(#ffn-arrow-comm)"/>
+</g>
+<g stroke="currentColor" stroke-opacity="0.6" stroke-width="1.2" fill="none">
+<line x1="277" y1="98" x2="296" y2="98" marker-end="url(#ffn-arrow)"/>
+<line x1="392" y1="98" x2="411" y2="98" marker-end="url(#ffn-arrow)"/>
+</g>
+<g fill="#1D9E75" font-size="14" font-weight="bold" text-anchor="middle">
+<text x="140" y="88">AG</text>
+<text x="545" y="88">RS</text>
+</g>
+<g fill="currentColor" fill-opacity="0.75" font-size="13" text-anchor="middle">
+<text x="62" y="150">sharded by token</text>
+<text x="345" y="150">sharded by feature</text>
+<text x="617" y="150">sharded by token</text>
+</g>
+</svg>
+```

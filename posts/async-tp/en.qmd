@@ -1,0 +1,454 @@
+---
+title: "Inside Async TP (1): Hiding Communication Behind Matrix Multiplication"
+subtitle: "A torchtitan walkthrough: from one line of config to every step of forward and backward"
+description: "In tensor parallelism, communication and matrix multiplication have to wait for each other. Async TP splits them into small blocks and computes as data arrives. This post explains the idea, and how torchtitan plugs it in by simply swapping a class."
+date: "2026-11-04"
+categories: [distributed-training, tensor-parallelism, torchtitan]
+bibliography: references.bib
+lang: en
+toc-title: "Contents"
+comments:
+  giscus:
+    repo: Mxandre/mxandre.github.io
+    language: en
+---
+
+::: {.callout-note}
+中文版：[阅读中文版](index.qmd)
+
+This is Part 1 of a series on Async TP. It covers the idea, how torchtitan plugs it in, and the forward and backward passes of the Column and Row projections. Part 2 will go inside PyTorch's fused operators (the pipeline, double buffering, symmetric memory, barriers), compare two ways of implementing reduce-scatter, and present a single-GPU simulation.
+
+The code in this post corresponds to torchtitan [`2db5513`](https://github.com/pytorch/torchtitan/tree/2db55136735f35ea77d629115890c7fa40decb02) and PyTorch 2.16 nightly. Both projects move quickly, so details may have changed. If you find a mistake, please point it out in the comments at the end.
+:::
+
+::: {.callout-tip}
+## How to read this post
+All examples use torchtitan's Llama3 debugmodel with TP = 2. Unless noted otherwise, shapes are **local shapes on rank0**. Derivations are tucked into collapsible boxes; feel free to skip them on a first read.
+
+Symbols used throughout:
+
+| Symbol | Meaning | Value in the examples |
+|---|---|---|
+| $R$ | Number of GPUs in the TP group | 2 |
+| $T$ | Total tokens in one microbatch on each DP rank (the sequence length $N$ in [the attention post](../attention-01/en.qmd)) | 16384 |
+| $D$ | Hidden dimension | 256 |
+| $F$ | FFN intermediate dimension | 768 |
+| $D_\text{in}$, $D_\text{out}$ | Full input and output feature counts of a given linear layer | w13: 256, 1536 (768 each for gate and up) |
+
+torchtitan's variable names follow the matrix multiplication convention $[M, K] \times [K, N]$: `m` means tokens, `k` means input features, and `n` means output features. So `x_shard_m` is x sharded by token, `x_shard_k` is x sharded by input feature, and `w_shard_n` is a weight sharded by output feature.
+:::
+
+## Background
+
+I've recently been studying **torchtitan**, a framework for training large models. I had already worked through how it uses spmd before I decided to start keeping notes, but there were still features it supports that I hadn't looked at. Lately I've been reading the source code behind its **Async TP** support, so I'm writing up the questions I ran into and what I learned along the way.
+
+## The starting point: queuing in tensor parallelism
+
+When a model is too large for one GPU, a common approach is **tensor parallelism** (TP): split each layer's weight matrices across several GPUs, so that each GPU computes only part of the result [@shoeybi2019megatron]. Adding **sequence parallelism** (SP) also splits the activations between layers by token, saving more memory [@korthikanti2023reducing].
+
+Once things are split, GPUs have to exchange data. In TP, the two most common communication operations are all-gather and reduce-scatter.
+
+### Three terms: GEMM, all-gather, reduce-scatter
+
+Here is an example with 2 GPUs and 4 tokens.
+
+**GEMM** simply means matrix multiplication. A linear layer $y = x W^\top$ is one GEMM, executed by the GPU's compute units (SMs).
+
+**all-gather (AG)**: each GPU holds one part; afterwards, every GPU holds all of it.
+
+```
+Before:  GPU0: [tokens 0-1]           GPU1: [tokens 2-3]
+After:   GPU0: [tokens 0-1 | 2-3]     GPU1: [tokens 0-1 | 2-3]
+```
+
+**reduce-scatter (RS)**: each GPU holds a full-size result that is only a *partial sum*. The results are added position by position, and each GPU keeps only the slice it is responsible for.
+
+```
+Before:  GPU0: [p0, 4 rows]             GPU1: [p1, 4 rows]        (true value = p0 + p1)
+After:   GPU0: [rows 0-1 of p0+p1]      GPU1: [rows 2-3 of p0+p1]
+```
+
+### What one FFN does under TP + SP
+
+Llama3's FFN is `w2(SwiGLU(w13(x)))`. With TP and SP enabled, the data flow on rank0 looks like this (@fig-ffn):
+
+::: {#fig-ffn}
+{{< include _fig-ffn.en.qmd >}}
+
+Data flow of one FFN on rank0 with SP enabled. The entry needs an all-gather to collect all tokens; the exit needs a reduce-scatter to add up the partial sums and shard the result by token again. The middle section is sharded by feature and needs no communication.
+:::
+
+- **w13 is Column parallel**: the weight is split by output feature, so each GPU handles half of gate and up. But it has to process every token, and each GPU holds only half of them, so an AG comes first.
+- **w2 is Row parallel**: the weight is split by input feature, so each GPU sees only half of the input features and produces only a partial sum. That is why an RS is needed. The RS also shards the result by token again, returning to the SP layout.
+- **The SwiGLU in between needs no communication**: w13's weight is stored as `[2, F, D]` (gate and up stacked together) and sharded along F, so each GPU gets gate and up for the same range of features. SwiGLU can therefore run entirely locally.
+
+The attention side has the same structure: wqkv is Column, wo is Row, and the middle is sharded by head.
+
+### The problem: communication and computation take turns
+
+The problem is that **the GEMM needs the result of the AG**, and **the RS needs the result of the GEMM**. The multiplication cannot start until the data has arrived, and the summation cannot start until the multiplication has finished. So on the timeline, the compute units sit idle during communication, and the network sits idle during computation (see the top half of @fig-overlap).
+
+Each transformer block has 4 of these waits: one AG and one RS each for attention and the FFN. The backward pass has 4 corresponding ones.
+
+## The core idea: split into blocks, compute as data arrives
+
+The key is a very simple mathematical fact: **a matrix multiplication can be split by rows**. Split the gathered input into $R$ blocks by source; multiplying each block by the weight gives the corresponding rows of the output:
+
+$$
+\text{AG}(X)\, W^\top =
+\begin{bmatrix} X_0 \\ X_1 \\ \vdots \\ X_{R-1} \end{bmatrix} W^\top =
+\begin{bmatrix} X_0 W^\top \\ X_1 W^\top \\ \vdots \\ X_{R-1} W^\top \end{bmatrix}.
+$$
+
+So there is no need to wait for every block. The local block $X_0$ can be computed right away while the next block is being fetched; by the time the current block is done, the next one has often already arrived (the bottom half of @fig-overlap).
+
+::: {#fig-overlap}
+{{< include _fig-overlap.en.qmd >}}
+
+Top: synchronous TP must wait for the all-gather to finish before starting the whole GEMM. Bottom: Async TP splits the input into 4 blocks, computes the local block first, and fetches the next block in the meantime. Total time drops from "communication + computation" to close to "whichever of the two is longer". The proportions come from the single-GPU simulation in Part 2.
+:::
+
+The reduce-scatter side works the other way around: each GPU **first computes the partial sum that another GPU needs**, and lets that GPU fetch it as soon as it is ready. While it is being fetched, the GPU moves on to the next block. Finally, each GPU adds up the partial sums it received. (Some intuition is enough for now; Part 2 explains this process in detail.)
+
+This idea of breaking dependencies and hiding communication through decomposition did not originate with PyTorch; Google did systematic work on it in XLA [@wang2023overlap]. PyTorch implements it as a set of fused operators built on **symmetric memory**, and torchtitan [@liang2025torchtitan] calls them directly.
+
+For the overlap to actually happen, two more conditions are needed:
+
+- **Fetching data must not use the compute units.** Within one machine, GPUs can read each other's memory directly (over NVLink). The copy is usually done by a dedicated copy engine, so it does not compete with the GEMM for SMs.
+- **Two streams.** Operations on the same stream run one after another, so fetching and computing must be on different streams to run at the same time.
+
+These two points, along with "how do we know the other GPU's data is ready", are the subject of Part 2. This post first looks at how torchtitan plugs all of this in.
+
+## Turning it on in torchtitan
+
+All it takes is adding a transform to the recipe ([`torchtitan_recipes/tests/models/llama3.py`](https://github.com/pytorch/torchtitan/blob/2db55136735f35ea77d629115890c7fa40decb02/torchtitan_recipes/tests/models/llama3.py#L129)):
+
+```python
+config = llama3_debugmodel(seq_len=seq_len)
+config = apply_transforms(
+    config,
+    [
+        AsyncTensorParallelTransform(
+            enable_sequence_parallel=config.parallelism.enable_sequence_parallel,
+            disable_inplace_wgrad_accum=True,
+        )
+    ],
+)
+```
+
+This recipe defaults to TP = 1, in which case the Async modules fall back to the synchronous version. To run the TP = 2 example in this post, set `config.parallelism.tensor_parallel_degree = 2` before calling `apply_transforms`.
+
+`ParallelismConfig` has no Async TP switch at all. torchtitan's convention is: **a different implementation is a different class, selected by the type of its config**, rather than a boolean flag^[This refers to the core eager path. The experimental graph_trainer takes another route: it captures the computation as a graph, and an Inductor pass automatically replaces it with the same fused operators. That route does use a boolean flag, `enable_async_tensor_parallel`. This post doesn't cover it.]. To understand what this call does, we first need to see how torchtitan describes a model.
+
+### A model is a tree of Configs
+
+The `Trainer.Config` returned by `llama3_debugmodel()` is a nested tree of dataclasses. The model part looks roughly like this (minor fields omitted):
+
+```python
+Llama3Model.Config(dim=256, vocab_size=2048,
+  layers=[
+    Llama3TransformerBlock.Config(
+      attention=GQAttention.Config(
+        qkv_linear=QKVLinear.Config(
+          wqkv=ColumnParallelLinear.Config(in=256, out=768, sharding_config=<colwise>)),
+        wo=RowParallelLinear.Config(in=256, out=256, sharding_config=<rowwise>)),
+      feed_forward=DenseFeedForward.Config(
+        w13=ColumnParallelLinear.Config(in=256, out=768, num_linears=2, sharding_config=<stacked_colwise>),
+        w2=RowParallelLinear.Config(in=768, out=256, sharding_config=<rowwise>)),
+      ...), ... ],   # 6 layers in total
+  lm_head=Linear.Config(in=256, out=2048, ...))
+```
+
+Two details determine everything that follows:
+
+- **Most nodes carry a `sharding_config`**: along which mesh axis and which dimension the parameters are split, and what layout the inputs and outputs should have. It says *how* to shard along an axis, not *how many ways*, so TP=2 and TP=8 produce the same tree.
+- **Each Config class remembers which module class it belongs to.** `Configurable.__init_subclass__` sets `Config._owner` to the enclosing class, and `config.build()` effectively runs `self._owner(config=...)` ([`configurable.py`](https://github.com/pytorch/torchtitan/blob/2db55136735f35ea77d629115890c7fa40decb02/torchtitan/config/configurable.py#L169)). So **swapping a node's Config type changes the module class that gets built (this is the key design that makes turning on Async TP possible)**.
+
+### The transform does one thing: swap node types
+
+`AsyncTensorParallelTransform.transform` ([`async_tensor_parallel.py`](https://github.com/pytorch/torchtitan/blob/2db55136735f35ea77d629115890c7fa40decb02/torchtitan/config/transform/async_tensor_parallel.py#L50)), simplified:
+
+```python
+if not self.enable_sequence_parallel:
+    raise ValueError("Async tensor parallelism requires sequence parallelism.")
+
+conversions = []
+for fqn, config, parent, attr in list(model.traverse(Linear.Config)):
+    if config._owner is ColumnParallelLinear:      # note: is, not issubclass
+        conversions.append((config, parent, attr, AsyncColumnParallelLinear))
+    elif config._owner is RowParallelLinear:
+        conversions.append((config, parent, attr, AsyncRowParallelLinear))
+
+# (omitted: the inplace_wgrad_accum check, see below)
+
+for config, parent, attr, replacement in conversions:
+    new = replacement.Config(**{f.name: getattr(config, f.name)      # copy every field,
+                                for f in fields(config)              # including sharding_config
+                                if f.name != "inplace_wgrad_accum"})
+    setattr(parent, attr, new)                                       # put it back in place
+```
+
+On the debugmodel, it replaces 24 nodes (wqkv, wo, w13 and w2 in each layer) and skips `lm_head`. Taking w2 as an example, only two things change:
+
+```diff
+- RowParallelLinear.Config(
++ AsyncRowParallelLinear.Config(
+      in_features=768, out_features=256, ...,
+-     inplace_wgrad_accum=True,
++     inplace_wgrad_accum=False,
+      sharding_config=<same object>,
+  )
+```
+
+A few design choices are worth noting:
+
+- **SP is required.** Without SP, the Column entry needs no AG and the Row exit does an all-reduce, so there is no AG or RS to split.
+- **Only the "stock" classes match.** `is` matches `ColumnParallelLinear` itself, not its subclasses. Quantized and LoRA linear layers change the computation by overriding `_linear`, but the Async forward never calls `_linear`. If they were swapped too, the quantization or LoRA computation would silently disappear. For the same reason, `AsyncTensorParallelTransform` and `LoRATransform` are registered as **not usable together**.
+- **`inplace_wgrad_accum` must be turned off explicitly.** This is an optimization in the synchronous version: during gradient accumulation, wgrad is added directly into the existing `weight.grad`, saving a temporary tensor. The Async version computes wgrad inside the fused operator, so it can't do this. By default the transform raises an error, requiring you to pass `disable_inplace_wgrad_accum=True` to show that you know this optimization is being turned off.
+
+::: {.callout-note collapse="true"}
+## Why `is` rather than `issubclass`
+
+`traverse(Linear.Config)` uses `isinstance`, so it finds every node in the Linear family; the second step then filters precisely with `owner is ...`. With `issubclass` instead:
+
+| Node | owner | Result with `is` | Result with `issubclass` |
+|---|---|---|---|
+| LoRA wqkv | Column subclass generated by LoRA | Skipped | Replaced by the plain Async class, LoRA is lost |
+| Custom projection with different communication semantics | Custom Column subclass | Skipped | Replaced by the plain Async class, the custom communication logic is lost |
+
+So the meaning of `is` is: **convert only nodes nobody else has changed, and leave everything else alone**.
+:::
+
+### Nothing changes in the parallelize step
+
+The whole process has four steps (@fig-stages), and Async TP changes only one of them.
+
+::: {#fig-stages}
+{{< include _fig-stages.en.qmd >}}
+
+From a recipe to a trainable model. Async TP only swaps the nodes' Config types in step ②. Not a line of code changes in steps ③ and ④; they just build different module classes.
+:::
+
+Step ④, `Module._parallelize` ([`module.py`](https://github.com/pytorch/torchtitan/blob/2db55136735f35ea77d629115890c7fa40decb02/torchtitan/models/base/module.py#L258)), does two things: it shards the parameters according to `sharding_config`, then wraps forward:
+
+```python
+def forward_with_redistribution(*args, **kwargs):
+    args, kwargs = self._redistribute_inputs(args, kwargs)   # redistribute inputs, src -> dst
+    outputs = fn(*args, **kwargs)                             # the original forward
+    return self._redistribute_outputs(outputs)                # redistribute outputs, src -> dst
+```
+
+But for these 4 projections, the `sharding_config` **specifies only src, not dst**, so the wrapper only asserts types and **issues no communication**. TP's AG and RS are written in the forward of the Column and Row classes themselves.
+
+This is why swapping a class is enough: the communication and the GEMM sit next to each other in the same forward, so a subclass can fuse them into one operator, while the wrapper, the parameter sharding and the checkpoint format all stay untouched.
+
+## The synchronous version: communication written out in forward
+
+First, the synchronous version being replaced ([`linear.py`](https://github.com/pytorch/torchtitan/blob/2db55136735f35ea77d629115890c7fa40decb02/torchtitan/models/common/linear/linear.py#L264)), simplified:
+
+```python
+class ColumnParallelLinear(Linear):
+    def forward(self, input):
+        # With SP: S(0) -> R, i.e. all-gather
+        x = spmd.redistribute(input, tp_group, src=spmd.S(0), dst=spmd.R)
+        return F.linear(x, self.weight)
+
+class RowParallelLinear(Linear):
+    def forward(self, input):
+        partial = F.linear(input, self.weight)            # each GPU has only a partial sum P
+        # With SP: P -> S(0), i.e. reduce-scatter
+        return spmd.redistribute(partial, tp_group, src=spmd.P, dst=spmd.S(0))
+```
+
+The backward pass is derived automatically by autograd: the backward of AG is RS, and the backward of RS is AG.
+
+| | forward | backward |
+|---|---|---|
+| Column (SP) | AG, then GEMM | dgrad, then RS |
+| Row (SP) | GEMM, then RS | AG, then dgrad |
+
+Each step has to wait for the previous one, which is the queuing described earlier.
+
+## The Async version: two custom autograd nodes
+
+The two Async modules themselves are thin. The real logic lives in two `torch.autograd.Function` classes ([`async_linear.py`](https://github.com/pytorch/torchtitan/blob/2db55136735f35ea77d629115890c7fa40decb02/torchtitan/models/common/linear/async_linear.py)).
+
+### The shell: the module's forward only does preparation
+
+```python
+class AsyncColumnParallelLinear(ColumnParallelLinear):
+    def forward(self, input):
+        tp_group = _tp_group_from_context()        # get the TP group from the current mesh on each forward
+        if tp_group is None:                       # no TP: fall back to the synchronous version
+            return super().forward(input)
+        weight_NK, bias_N = self._flatten_weight_and_bias(self.weight, self.bias)
+        output = remat.region(AsyncAllGatherLinear.apply, ...)(
+            input, weight_NK, bias_N, tp_group, tp_group.group_name)
+        return self._unflatten_output(output, self.weight)
+```
+
+- **Flatten and unflatten are a pair**: w13's weight is stored as `[2, 384, 256]`, flattened to `[768, 256]` for the computation, and the output is then split from `[16384, 768]` back into `[16384, 2, 384]`. Both steps are just views; no data is copied.
+- **`remat.region`** gives this section a name, so the activation recomputation policy can decide whether to save or recompute it. Without recomputation enabled around it, it simply calls the function.
+
+`AsyncRowParallelLinear.forward` has exactly the same structure; it just calls `AsyncLinearReduceScatter.apply`.
+
+### Column: `AsyncAllGatherLinear`
+
+**forward** does four things:
+
+| Step | Code | Shape on rank0 |
+|---|---|---|
+| Input | | `x_shard_m [8192, 256]`, sharded by token |
+| Fused AG and GEMM | `fused_all_gather_matmul(x_shard_m, [w.T], 0, group_name)` | Returns `x_full [16384, 256]` and `y [16384, 768]` |
+| Slice out a shard | `chunk(x_full, 2, dim=1)[rank].contiguous()` | `x_shard_k [16384, 128]` |
+| Save for backward | `ctx.save_for_backward(x_shard_k, w)` | Returns `y` |
+
+The third step struck me as odd when I read it, and I think it's worth sharing: what gets saved is neither the input `x_shard_m` (sharded by token) nor the gathered `x_full`, but **a slice of `x_full` cut along the input features**.
+
+First, why not save `x_full`: it is $R$ times the size of the input. `x_shard_k` has exactly as many elements as the input, and the two GPUs' slices together make up the complete x. It's just sharded a different way.
+
+Second, why shard by input feature rather than simply save the input. The reason lies in wgrad during the backward pass. Let's look at just what wgrad computes. Three tensors are involved on rank0:
+
+| Tensor | Shape | Notes |
+|---|---|---|
+| $dy$ | $[T, D_\text{out}/R] = [16384, 768]$ | All tokens, the output features this GPU owns. **Already complete on this GPU** |
+| $x$ | $[T, D_\text{in}] = [16384, 256]$ | All tokens, all input features. **Needs gathering** |
+| $dW$ | $[D_\text{out}/R, D_\text{in}] = [768, 256]$ | The gradient of this GPU's slice of the weight, which is what we want |
+
+Each element of $dW$ is a sum over all tokens (index $t$ is a token, $o$ an output feature, $i$ an input feature):
+
+$$
+dW[o, i] = \sum_{t=1}^{T} dy[t, o] \cdot x[t, i].
+$$
+
+Look at the index $i$: **column $i$ of $dW$ uses only column $i$ of $x$**, plus the already complete $dy$. So if we split $x$ by columns (input features), each block corresponds exactly to the same columns of $dW$:
+
+| | Left half of $x$ (features 0 to 127) | Right half of $x$ (features 128 to 255) |
+|---|---|---|
+| Held by | rank0's `x_shard_k` | rank1's `x_shard_k` |
+| Used to compute | Left half of $dW$ | Right half of $dW$ |
+
+So rank0 can first compute the left half of $dW$ from the left half it saved, fetch rank1's right half in the meantime, and compute the right half of $dW$ once it arrives. **Each block writes its own columns, the result is final as soon as it is written, and the blocks are independent of each other.** This is exactly the "compute as data arrives" pattern the fused operator is good at.
+
+::: {.callout-note collapse="true"}
+## What if we saved the input (sharded by token)
+
+Sharding by token means splitting $x$ by **rows**. And the row index $t$ is exactly the dimension being summed in the formula:
+
+$$
+dW[o, i] = \underbrace{\sum_{t \in \text{rank0's tokens}} dy[t, o] \cdot x[t, i]}_{\text{partial sum}}
++ \underbrace{\sum_{t \in \text{rank1's tokens}} dy[t, o] \cdot x[t, i]}_{\text{partial sum}}.
+$$
+
+Each arriving block of tokens contributes a part to **every element** of $dW$, so the results of all blocks must be accumulated to get the final answer.
+
+This route does actually work: `fused_all_gather_matmul` has a dedicated branch for gathering along the last dimension (taken when `gather_dim` is the last dimension). Transposing `x_shard_m` and gathering along tokens would land there. It accumulates each block into the same output with `addmm_`:
+
+```python
+if first:
+    torch.ops.aten.mm.out(shard, B_shard[rank], **kwargs, out=out)
+else:
+    out.addmm_(shard, B_shard[rank])    # accumulate into the same output
+```
+
+The cost: all blocks write the same output, so they can only be computed one after another, serialized by events; and returning the gathered result takes an extra `cat` (the source comment calls this path "inefficient"). Sharding by input feature avoids all this: each block writes its own columns, and blocks don't depend on each other. I haven't measured how much the two paths actually differ.
+:::
+
+::: {.callout-note collapse="true"}
+## Why the code has transposes
+
+torchtitan uses the default path of `fused_all_gather_matmul` (`gather_dim=0`): **gather A along dimension 0 (rows), then compute A times B, with each block of A writing the corresponding rows of the result**. But what we need is "gather x by columns, with each block writing some columns of $dW$".
+
+Transposing everything turns columns into rows: columns of $x$ become rows of $x^\top$, columns of $dW$ become rows of $dW^\top$, and $dW^\top = x^\top dy$. So the code first transposes `x_shard_k` into $[D_\text{in}/R, T]$, has the fused operator compute $dW^\top$, and finally transposes back:
+
+```python
+_, [grad_w_T] = fused_all_gather_matmul(x_shard_k.T.contiguous(), [grad_y], 0, group_name)
+grad_w = grad_w_T.T.contiguous()
+```
+
+These two transposes only serve to land the computation on the default path. What gets computed is exactly the formula above.
+:::
+
+The two gradients in **backward** each use one fused operator (Part 2 covers what happens inside them):
+
+| Gradient | Formula | Operator |
+|---|---|---|
+| dgrad | $dx = \text{RS}(dy\, W)$ | `fused_matmul_reduce_scatter(dy, W)`: the AG in forward corresponds to an RS in backward |
+| wgrad | $dW[o, i] = \sum_t dy[t, o]\, x[t, i]$ | `fused_all_gather_matmul(x_shard_kᵀ, [dy])`: gathers x again by columns (input features) |
+
+### Row: `AsyncLinearReduceScatter`
+
+Row's input is already "all tokens, sharded by feature", so things are simpler:
+
+| | What it does | Shape on rank0 |
+|---|---|---|
+| forward | `fused_matmul_reduce_scatter(x, w.T, "sum", 0, group_name)` | `h [16384, 384]` becomes `y [8192, 256]` |
+| Saved | **The input itself**, no re-slicing needed | `h [16384, 384]` |
+| dgrad | `fused_all_gather_matmul(dy_shard, [w])`: gathers dy along tokens while computing dx | Also returns the complete `dy [16384, 256]` |
+| wgrad | One plain GEMM using the complete dy from the previous step: `mm(dyᵀ, h, out_dtype=fp32)` | `dW [256, 384]` |
+
+Two details:
+
+- **Partial sums are combined with sum, not avg.** TP's partial sums are **one sum that has been split up**: cut the input features into $R$ segments, and $y = \sum_{r=0}^{R-1} x_r W_r^\top$, with each GPU computing one term. The true value can only be their sum. avg suits cases like DP, where different data produces estimates of the same quantity.
+- **The bias is added after the RS.** The bias is the same on every GPU, so adding it before the RS would count it $R$ times after the sum. The synchronous version first converts the bias into "partial sum" form; the Async version simply adds it once after the RS, with the same effect. Llama3 has no bias.
+
+### The duality in one table
+
+| | forward | backward dgrad | backward wgrad |
+|---|---|---|---|
+| Column | AG + GEMM | GEMM + RS | AG (along input features) + GEMM |
+| Row | GEMM + RS | AG + GEMM | Plain GEMM, no communication |
+
+forward and dgrad mirror each other: Column's forward is Row's dgrad, and vice versa. That is why all of Async TP needs only two operators: `fused_all_gather_matmul` and `fused_matmul_reduce_scatter`.
+
+## Memory: what backward needs to save
+
+Computing wgrad in backward requires the projection's input $x$ (see the formula above), so forward has to keep a copy of $x$ for backward. The question is how much.
+
+The Async version follows one uniform rule: **each projection saves only $1/R$ of its full input, namely "all tokens × the share of input features this GPU owns"**. Using the debugmodel, TP=2, rank0 and bf16 as an example^[This table counts only the input $x$ needed by wgrad. It excludes other activations such as projection outputs and SwiGLU intermediates, so the "Total" is not the activation memory of a whole layer. All numbers are derived from shapes and code rather than measured, and the synchronous column assumes the default remat policy.]:
+
+| Projection | Type | Full input (all tokens × all input features) | Part saved on rank0 | Async | Synchronous (default remat policy) |
+|---|---|---|---|---|---|
+| wqkv | Column | `[16384, 256]`: hidden states after norm | Features 0 to 127: `[16384, 128]` | 4 MiB | 8 MiB |
+| wo | Row | `[16384, 256]`: attention output of 16 heads | This GPU's 8 heads: `[16384, 128]` | 4 MiB | 4 MiB |
+| w13 | Column | `[16384, 256]`: hidden states after norm | Features 0 to 127: `[16384, 128]` | 4 MiB | 8 MiB |
+| w2 | Row | `[16384, 768]`: SwiGLU output | This GPU's 384 features: `[16384, 384]` | 12 MiB | 12 MiB |
+| Total | | | | **24 MiB** | **32 MiB** |
+
+The second dimension is sometimes 128 and sometimes 384 because the projections have different **input feature counts**: the first three take 256-dimensional inputs, while w2 takes the FFN intermediate dimension of 768, each divided by $R = 2$. Weights are only referenced and take no extra memory.
+
+Column and Row differ in how this $1/R$ share comes about:
+
+- **Row doesn't need to do anything.** Its input is already "all tokens, sharded by feature", so saving the input itself is enough. The synchronous and Async versions save the same thing.
+- **Column has to slice it out.** Its input is sharded by token, so forward first gathers it into `x_full [16384, 256]` and then slices out this GPU's `x_shard_k` by feature. The synchronous version (under the default remat policy) saves the whole gathered `x_full`, twice the size of the Async version; to get down to 4 MiB, it would have to hand the AG to activation recomputation and redo the AG in backward.
+
+The price of this memory saving is that wgrad in backward has to gather $x$ again by columns. That communication, however, is also hidden behind a GEMM.
+
+## Costs and limitations
+
+Async TP isn't free:
+
+| Limitation | Reason |
+|---|---|
+| SP is required | Without SP there is no AG or RS to split |
+| The TP group must be within one machine, with direct P2P access between GPUs (ideally NVLink) | It relies on directly reading and writing other GPUs' memory |
+| It can be slower for small shapes | After splitting, each GEMM block is too small, and with the synchronization overhead it isn't worth it |
+| Not bitwise identical to the synchronous version | The summation order of reduce-scatter differs (covered in Part 2) |
+| No support for LoRA, quantized linear layers or `inplace_wgrad_accum` | The fused operators bypass `_linear`, and wgrad is computed inside the operator |
+| Activation recomputation can only treat a whole projection as one region | The synchronous version can control AG and GEMM separately; the Async version merges them |
+| More communication in backward: 2 extra AGs per block | Each Column's wgrad has to gather $x$ again. The synchronous version (default remat policy) saved the gathered $x$ and doesn't need this step |
+| reduce-scatter needs extra temporary memory | The fused operator collects $R$ partial sums before summing them locally, so its temporary tensor is $R$ times the output. In w2's forward, for example, the temporary tensor is `[16384, 256]` while the output is `[8192, 256]`. Each communication group also keeps a resident shared buffer |
+
+## Summary
+
+- The core of Async TP is **splitting the matrix multiplication by rows**: on the AG side, compute the blocks you already have first; on the RS side, compute the blocks others need first. Communication then hides behind computation.
+- torchtitan enables it with a **config transform that swaps node types**. Parameter sharding, the wrapper and the checkpoint format all stay the same; only the forward of Column and Row changes.
+- The whole implementation uses just **two fused operators**. The forward and backward of Column and Row mirror each other.
+- `x_shard_k` is sharded by input feature because column $i$ of $dW$ uses only column $i$ of $x$, so wgrad in backward can also "write those columns of $dW$ as each block arrives".
+
+One question remains unanswered: **how exactly do the fused operators compute as data arrives?** How do GPUs read each other's memory directly, how do they know the other side is ready, and why is reduce-scatter implemented as an all-to-all plus a local sum? That is the topic of the next post.
+
+## References
+
+::: {#refs}
+:::

@@ -1,0 +1,449 @@
+---
+title: "Async TP 拆解（1）：让通信藏到矩阵乘法后面"
+subtitle: "以 torchtitan 为例：从一行配置到前向、反向的每一步"
+description: "张量并行里，通信和矩阵乘法只能排队执行。Async TP 把它们切成小块，边收边算。这一篇讲清楚它的思路，以及 torchtitan 是怎么用「换一个类」的方式把它接进来的。"
+date: "2026-11-04"
+categories: [distributed-training, tensor-parallelism, torchtitan]
+bibliography: references.bib
+---
+
+::: {.callout-note}
+English version: [Read in English](en.qmd)
+
+这是 Async TP 系列的第 1 篇，讲思路、torchtitan 的接入方式，以及 Column / Row 两种投影的前向和反向。第 2 篇会钻进 PyTorch 的融合算子内部（流水线、双缓冲、symmetric memory、barrier），对比两种 reduce-scatter 的实现，并给出一个单卡模拟实验。
+
+文中代码对应 torchtitan 的 [`2db5513`](https://github.com/pytorch/torchtitan/tree/2db55136735f35ea77d629115890c7fa40decb02) 和 PyTorch 2.16 nightly。两个项目都在快速迭代，细节可能已经变了。如果发现写错的地方，欢迎在文末评论区指出。
+:::
+
+::: {.callout-tip}
+## 阅读建议
+文中的例子都用 torchtitan 自带的 Llama3 debugmodel，TP = 2。除非特别说明，形状都是 **rank0 上的本地形状**。推导放在可折叠的框里，第一次读可以跳过。
+
+全文用到的符号：
+
+| 符号 | 含义 | 例子里的值 |
+|---|---|---|
+| $R$ | TP 的卡数 | 2 |
+| $T$ | 每个 DP rank 上，一个 microbatch 的 token 总数（相当于 [Attention 那篇](../attention-01/index.qmd)里的序列长度 $N$） | 16384 |
+| $D$ | hidden 维度 | 256 |
+| $F$ | FFN 的中间维度 | 768 |
+| $D_\text{in}$、$D_\text{out}$ | 某一个线性层完整的输入、输出特征数 | w13：256、1536（gate 和 up 各 768） |
+
+torchtitan 的变量名沿用了矩阵乘法 $[M, K] \times [K, N]$ 的习惯：`m` 指 token，`k` 指输入特征，`n` 指输出特征。所以 `x_shard_m` 是按 token 切的 x，`x_shard_k` 是按输入特征切的 x，`w_shard_n` 是按输出特征切的权重。
+:::
+
+## 小背景
+
+想记录这个功能的原因是因为最近我在研究 **torchtitan** 这种大模型训练的框架，之前在还没有决定开始记录调研过程时已经把它内部关于 spmd 的使用调研完了。但仍然有一些这个框架能够支持的功能没有接触到。而最近就在看源码在支持 **Async TP** 这一点的具体实现。所以把这个过程遇到的问题与总结记录下来分享给大家。
+
+## 起点：张量并行里的「排队」
+
+模型大到一张卡放不下时，一种常见的做法是**张量并行**（Tensor Parallelism，TP）：把每一层的权重矩阵切开，分给几张卡，每张卡只算其中一部分 [@shoeybi2019megatron]。再配合**序列并行**（Sequence Parallelism，SP），把层与层之间的激活也按 token 切开，进一步省显存 [@korthikanti2023reducing]。
+
+切开之后，卡与卡之间就要交换数据。在 TP 里，最常见的两种通信是 all-gather 和 reduce-scatter。
+
+### 三个词：GEMM、all-gather、reduce-scatter
+
+用 2 张卡、4 个 token 来说明。
+
+**GEMM** 就是矩阵乘法。一个 Linear 层 $y = x W^\top$ 就是一次 GEMM，由 GPU 的计算单元（SM）完成。
+
+**all-gather（AG）**：每张卡各有一部分，结束后每张卡都拿到完整的全部。
+
+```
+之前:  卡0: [token 0-1]           卡1: [token 2-3]
+之后:  卡0: [token 0-1 | 2-3]     卡1: [token 0-1 | 2-3]
+```
+
+**reduce-scatter（RS）**：每张卡都有一份完整大小、但只是「部分和」的结果。先把对应位置加起来，再每张卡只留自己负责的那一段。
+
+```
+之前:  卡0: [p0，4 行]     卡1: [p1，4 行]          （真值 = p0 + p1）
+之后:  卡0: [第 0-1 行的 p0+p1]     卡1: [第 2-3 行的 p0+p1]
+```
+
+### 一个 FFN 在 TP + SP 下做了什么
+
+Llama3 的 FFN 是 `w2(SwiGLU(w13(x)))`。开启 TP 和 SP 后，rank0 上的数据流是这样的（@fig-ffn）：
+
+::: {#fig-ffn}
+{{< include _fig-ffn.qmd >}}
+
+开启 SP 时，一个 FFN 在 rank0 上的数据流。入口要 all-gather 把 token 聚齐，出口要 reduce-scatter 把部分和加起来、再按 token 切回去。中间一段按特征切开，不需要任何通信。
+:::
+
+- **w13 是 Column 并行**：权重按输出特征切开，每张卡负责一半的 gate 和 up。但它要处理所有 token，手里只有一半 token 不够用，所以要先 AG。
+- **w2 是 Row 并行**：权重按输入特征切开，每张卡只看到一半的输入特征，算出来的只是部分和，所以要 RS。RS 顺带把结果按 token 切回去，回到 SP 的布局。
+- **中间的 SwiGLU 不需要通信**：w13 的权重存成 `[2, F, D]`（gate 和 up 堆在一起），切的是 F 这一维，所以每张卡拿到的是同一段特征上的 gate 和 up，SwiGLU 在本地就能算完。
+
+attention 那一侧是同样的结构：wqkv 是 Column，wo 是 Row，中间按 head 切开。
+
+### 问题：通信和计算在排队
+
+问题在于，**GEMM 要用 AG 的结果**，**RS 要用 GEMM 的结果**。数据没到齐，乘法就不能开始；乘法没算完，求和就不能开始。于是时间线上，通信时计算单元空着，计算时网络空着（见 @fig-overlap 的上半部分）。
+
+一个 transformer block 里，这样的「排队」有 4 次：attention 和 FFN 各有一次 AG、一次 RS。反向还有对应的 4 次。
+
+## 核心想法：切块，边收边算
+
+关键是一个很简单的数学事实：**矩阵乘法可以按行拆开算**。把聚齐后的输入按来源切成 $R$ 块，每一块各自乘以权重，就得到输出里对应的那几行：
+
+$$
+\text{AG}(X)\, W^\top =
+\begin{bmatrix} X_0 \\ X_1 \\ \vdots \\ X_{R-1} \end{bmatrix} W^\top =
+\begin{bmatrix} X_0 W^\top \\ X_1 W^\top \\ \vdots \\ X_{R-1} W^\top \end{bmatrix}.
+$$
+
+所以没必要等所有块都到齐：自己手里的 $X_0$ 可以马上开始算，同时去取下一块；当前这块算完时，下一块往往也已经到了（@fig-overlap 的下半部分）。
+
+::: {#fig-overlap}
+{{< include _fig-overlap.qmd >}}
+
+上：同步 TP 必须等 all-gather 全部完成，才能开始整块 GEMM。下：Async TP 把输入切成 4 块，先算本地那块，同时去取下一块，总时间从「通信 + 计算」缩短到接近「两者中较长的那个」。图中比例取自第 2 篇里的单卡模拟实验。
+:::
+
+reduce-scatter 那一侧是反过来的：每张卡**先算别人需要的那块部分和**，算完就让对方来取；对方取的同时，自己接着算下一块。最后每张卡把收到的几份部分和加起来（这里先建立一点直觉就可以，我们会在第二篇中详细说清楚这个过程）。
+
+这种「把依赖拆开、用分块来隐藏通信」的思路并不是 PyTorch 首创的，Google 在 XLA 上也做过系统性的工作 [@wang2023overlap]。PyTorch 把它实现成了一组基于 **symmetric memory** 的融合算子，torchtitan [@liang2025torchtitan] 直接调用它们。
+
+要让重叠真正发生，还需要两个条件：
+
+- **取数据不能占用计算单元**。同一台机器里，卡与卡可以直接读对方的显存（经过 NVLink），拷贝通常由专门的拷贝引擎完成，不和 GEMM 抢 SM。
+- **两条 stream**。同一条 stream 上的操作只能串行执行，所以取数据和计算必须放在不同的 stream 上，才能同时进行。
+
+这两点，以及「怎么知道对方的数据已经准备好了」，是第 2 篇的主题。这一篇先看 torchtitan 是怎么把它接进来的。
+
+## torchtitan 里怎么打开它
+
+在 recipe 里加一个 transform 就行（[`torchtitan_recipes/tests/models/llama3.py`](https://github.com/pytorch/torchtitan/blob/2db55136735f35ea77d629115890c7fa40decb02/torchtitan_recipes/tests/models/llama3.py#L129)）：
+
+```python
+config = llama3_debugmodel(seq_len=seq_len)
+config = apply_transforms(
+    config,
+    [
+        AsyncTensorParallelTransform(
+            enable_sequence_parallel=config.parallelism.enable_sequence_parallel,
+            disable_inplace_wgrad_accum=True,
+        )
+    ],
+)
+```
+
+这个 recipe 默认是 TP = 1，此时 Async 模块会退回同步版。要跑文中 TP = 2 的例子，需要在调用 `apply_transforms` 之前设置 `config.parallelism.tensor_parallel_degree = 2`。
+
+`ParallelismConfig` 里没有任何 Async TP 的开关。torchtitan 的约定是：**换一种实现，就换一个类，并且通过 config 的类型来选择**，而不是加一个布尔开关^[这里说的是核心的 eager 路径。实验性的 graph_trainer 走另一条路：先把计算捕获成图，再由 Inductor 的 pass 自动替换成同样的融合算子，它用的是一个布尔开关 `enable_async_tensor_parallel`。本文不展开。]。要理解这一行做了什么，得先看 torchtitan 的模型是怎么描述的。
+
+### 模型 = 一棵 Config 树
+
+`llama3_debugmodel()` 返回的 `Trainer.Config` 是一棵嵌套的 dataclass 树。模型部分大致长这样（省略了次要字段）：
+
+```python
+Llama3Model.Config(dim=256, vocab_size=2048,
+  layers=[
+    Llama3TransformerBlock.Config(
+      attention=GQAttention.Config(
+        qkv_linear=QKVLinear.Config(
+          wqkv=ColumnParallelLinear.Config(in=256, out=768, sharding_config=<colwise>)),
+        wo=RowParallelLinear.Config(in=256, out=256, sharding_config=<rowwise>)),
+      feed_forward=DenseFeedForward.Config(
+        w13=ColumnParallelLinear.Config(in=256, out=768, num_linears=2, sharding_config=<stacked_colwise>),
+        w2=RowParallelLinear.Config(in=768, out=256, sharding_config=<rowwise>)),
+      ...), ... ],   # 一共 6 层
+  lm_head=Linear.Config(in=256, out=2048, ...))
+```
+
+有两个细节决定了后面的一切：
+
+- **大多数节点都带着一份 `sharding_config`**：参数沿哪个 mesh 轴、切哪一维，输入输出应该是什么布局。它只写「按哪个轴怎么切」，不写「切几份」，所以 TP=2 和 TP=8 得到的是同一棵树。
+- **每个 Config 类记得自己属于哪个模块类**。`Configurable.__init_subclass__` 会把 `Config._owner` 设成外层的类，`config.build()` 实际执行的就是 `self._owner(config=...)`（[`configurable.py`](https://github.com/pytorch/torchtitan/blob/2db55136735f35ea77d629115890c7fa40decb02/torchtitan/config/configurable.py#L169)）。所以**换掉一个节点的 Config 类型，build 出来的模块类就跟着变了（这一点正是打开 AsyncTP 开关的关键设计）**。
+
+### transform 只做一件事：换节点类型
+
+`AsyncTensorParallelTransform.transform`（[`async_tensor_parallel.py`](https://github.com/pytorch/torchtitan/blob/2db55136735f35ea77d629115890c7fa40decb02/torchtitan/config/transform/async_tensor_parallel.py#L50)）简化后是这样的：
+
+```python
+if not self.enable_sequence_parallel:
+    raise ValueError("Async tensor parallelism requires sequence parallelism.")
+
+conversions = []
+for fqn, config, parent, attr in list(model.traverse(Linear.Config)):
+    if config._owner is ColumnParallelLinear:      # 注意是 is，不是 issubclass
+        conversions.append((config, parent, attr, AsyncColumnParallelLinear))
+    elif config._owner is RowParallelLinear:
+        conversions.append((config, parent, attr, AsyncRowParallelLinear))
+
+# （省略：检查 inplace_wgrad_accum，见下文）
+
+for config, parent, attr, replacement in conversions:
+    new = replacement.Config(**{f.name: getattr(config, f.name)      # 复制所有字段，
+                                for f in fields(config)              # 包括 sharding_config
+                                if f.name != "inplace_wgrad_accum"})
+    setattr(parent, attr, new)                                       # 挂回原来的位置
+```
+
+在 debugmodel 上，它会把每层的 wqkv、wo、w13、w2 一共 24 个节点换掉，跳过 `lm_head`。以 w2 为例，前后只有两处不同：
+
+```diff
+- RowParallelLinear.Config(
++ AsyncRowParallelLinear.Config(
+      in_features=768, out_features=256, ...,
+-     inplace_wgrad_accum=True,
++     inplace_wgrad_accum=False,
+      sharding_config=<同一个对象>,
+  )
+```
+
+几个设计选择值得留意：
+
+- **必须开 SP**。不开 SP 时，Column 的入口不需要 AG，Row 的出口做的是 all-reduce，没有 AG / RS 可以拆。
+- **只匹配「原装」的类**。`is` 只认 `ColumnParallelLinear` 本身，不认它的子类。量化、LoRA 的线性层都是通过重写 `_linear` 来改变计算的，而 Async 版的 forward 根本不调用 `_linear`，如果把它们也换掉，量化或 LoRA 的那部分计算就会悄悄消失。出于同样的原因，`AsyncTensorParallelTransform` 和 `LoRATransform` 被登记为**不能同时使用**。
+- **`inplace_wgrad_accum` 必须显式关掉**。这是同步版的一个优化：梯度累积时，把 wgrad 直接加进已有的 `weight.grad`，省掉一个临时张量。Async 版的 wgrad 是在融合算子内部算出来的，做不到这一点。默认情况下 transform 会直接报错，要求你传 `disable_inplace_wgrad_accum=True`，表明你知道这个优化被关掉了。
+
+::: {.callout-note collapse="true"}
+## 为什么用 `is` 而不是 `issubclass`
+
+`traverse(Linear.Config)` 用的是 `isinstance`，会把 Linear 家族的节点全部找出来；第二层再用 `owner is ...` 精确筛选。如果改成 `issubclass`：
+
+| 节点 | owner | `is` 的结果 | `issubclass` 的结果 |
+|---|---|---|---|
+| LoRA 版的 wqkv | LoRA 生成的 Column 子类 | 跳过 | 被换成普通 Async 类，LoRA 丢失 |
+| 改写了通信语义的自定义投影 | 自定义的 Column 子类 | 跳过 | 被换成普通 Async 类，改写的通信逻辑丢失 |
+
+所以 `is` 的语义是：**只转换没被别人改过的节点，其余一律不碰**。
+:::
+
+### 并行化这一步什么都没变
+
+整个流程分四步（@fig-stages），Async TP 只改动其中一步。
+
+::: {#fig-stages}
+{{< include _fig-stages.qmd >}}
+
+从 recipe 到能训练的模型。Async TP 只在第 ② 步换掉了节点的 Config 类型；第 ③、④ 步的代码一行都没变，只是造出来的模块类不一样了。
+:::
+
+第 ④ 步 `Module._parallelize`（[`module.py`](https://github.com/pytorch/torchtitan/blob/2db55136735f35ea77d629115890c7fa40decb02/torchtitan/models/base/module.py#L258)）做两件事：按 `sharding_config` 切参数，然后把 forward 包一层：
+
+```python
+def forward_with_redistribution(*args, **kwargs):
+    args, kwargs = self._redistribute_inputs(args, kwargs)   # 按 src -> dst 重分布输入
+    outputs = fn(*args, **kwargs)                             # 原来的 forward
+    return self._redistribute_outputs(outputs)                # 按 src -> dst 重分布输出
+```
+
+但对于这 4 个投影，它们的 `sharding_config` **只写了 src、没有写 dst**，所以包装层只做类型断言，**不发起任何通信**。TP 的 AG 和 RS，是写在 Column / Row 类自己的 forward 里的。
+
+这正是「换一个类」就够了的原因：通信和 GEMM 挨在同一个 forward 里，子类可以把它们融合成一个算子，而外面的包装层、参数切分方式、checkpoint 格式都不用动。
+
+## 同步版：通信显式写在 forward 里
+
+先看被替换掉的同步版（[`linear.py`](https://github.com/pytorch/torchtitan/blob/2db55136735f35ea77d629115890c7fa40decb02/torchtitan/models/common/linear/linear.py#L264)），简化后：
+
+```python
+class ColumnParallelLinear(Linear):
+    def forward(self, input):
+        # SP 时：S(0) -> R，也就是 all-gather
+        x = spmd.redistribute(input, tp_group, src=spmd.S(0), dst=spmd.R)
+        return F.linear(x, self.weight)
+
+class RowParallelLinear(Linear):
+    def forward(self, input):
+        partial = F.linear(input, self.weight)            # 每张卡只是部分和 P
+        # SP 时：P -> S(0)，也就是 reduce-scatter
+        return spmd.redistribute(partial, tp_group, src=spmd.P, dst=spmd.S(0))
+```
+
+反向由 autograd 自动推导：AG 的反向是 RS，RS 的反向是 AG。
+
+| | forward | backward |
+|---|---|---|
+| Column（SP） | AG，再 GEMM | dgrad 之后 RS |
+| Row（SP） | GEMM，再 RS | 先 AG，再 dgrad |
+
+每一步都要等前一步完成，这就是前面说的「排队」。
+
+## Async 版：两个自定义的 autograd 节点
+
+Async 版的两个模块本身很薄，真正的逻辑在两个 `torch.autograd.Function` 里（[`async_linear.py`](https://github.com/pytorch/torchtitan/blob/2db55136735f35ea77d629115890c7fa40decb02/torchtitan/models/common/linear/async_linear.py)）。
+
+### 外壳：模块的 forward 只做准备工作
+
+```python
+class AsyncColumnParallelLinear(ColumnParallelLinear):
+    def forward(self, input):
+        tp_group = _tp_group_from_context()        # 每次 forward 从当前 mesh 取 TP group
+        if tp_group is None:                       # 没有 TP：退回同步版
+            return super().forward(input)
+        weight_NK, bias_N = self._flatten_weight_and_bias(self.weight, self.bias)
+        output = remat.region(AsyncAllGatherLinear.apply, ...)(
+            input, weight_NK, bias_N, tp_group, tp_group.group_name)
+        return self._unflatten_output(output, self.weight)
+```
+
+- **flatten 和 unflatten 是一对**：w13 的权重存成 `[2, 384, 256]`，计算时展平成 `[768, 256]`，算完再把输出从 `[16384, 768]` 拆回 `[16384, 2, 384]`。这两步都只是视图，不拷贝数据。
+- **`remat.region`** 给这一段起个名字，供激活重算的策略决定保存还是重算。外面没有开重算时，它就是原样调用。
+
+`AsyncRowParallelLinear.forward` 的结构完全一样，只是调用 `AsyncLinearReduceScatter.apply`。
+
+### Column：`AsyncAllGatherLinear`
+
+**forward** 一共做了四件事：
+
+| 步骤 | 代码 | rank0 上的形状 |
+|---|---|---|
+| 输入 | | `x_shard_m [8192, 256]`，按 token 切 |
+| AG 和 GEMM 融合 | `fused_all_gather_matmul(x_shard_m, [w.T], 0, group_name)` | 返回 `x_full [16384, 256]` 和 `y [16384, 768]` |
+| 切出一个分片 | `chunk(x_full, 2, dim=1)[rank].contiguous()` | `x_shard_k [16384, 128]` |
+| 保存给反向 | `ctx.save_for_backward(x_shard_k, w)` | 返回 `y` |
+
+第三步我在看的时候觉得很奇怪，觉得值得和大家分享一下：保存的既不是输入 `x_shard_m`（按 token 切），也不是聚齐后的 `x_full`，而是 `x_full` **按输入特征切出来的一片**。
+
+先说为什么不存 `x_full`：它是输入的 $R$ 倍大。`x_shard_k` 和输入的元素个数一样多，两张卡合起来也正好拼成完整的 x，只是换了一种切法。
+
+再说为什么要按输入特征切，而不是直接存输入。这是为了反向里的 wgrad。先只看 wgrad 本身在算什么，rank0 上涉及三个张量：
+
+| 张量 | 形状 | 说明 |
+|---|---|---|
+| $dy$ | $[T, D_\text{out}/R] = [16384, 768]$ | 所有 token、本卡负责的输出特征。**已经完整地在本卡上** |
+| $x$ | $[T, D_\text{in}] = [16384, 256]$ | 所有 token、所有输入特征。**需要聚齐** |
+| $dW$ | $[D_\text{out}/R, D_\text{in}] = [768, 256]$ | 本卡那一片权重的梯度，也就是要算的结果 |
+
+$dW$ 的每个元素，是对所有 token 求和（下标 $t$ 表示 token，$o$ 表示输出特征，$i$ 表示输入特征）：
+
+$$
+dW[o, i] = \sum_{t=1}^{T} dy[t, o] \cdot x[t, i].
+$$
+
+往下标 $i$ 看：**$dW$ 的第 $i$ 列，只用到 $x$ 的第 $i$ 列**，再加上本来就完整的 $dy$。所以把 $x$ 按列（输入特征）切开，每一块就正好对应 $dW$ 的那几列：
+
+| | $x$ 的左半边（特征 0 到 127） | $x$ 的右半边（特征 128 到 255） |
+|---|---|---|
+| 谁存着它 | rank0 的 `x_shard_k` | rank1 的 `x_shard_k` |
+| 用来算 | $dW$ 的左半边 | $dW$ 的右半边 |
+
+于是 rank0 可以先用自己存的左半边算出 $dW$ 的左半边，同时去取 rank1 的右半边，到了再算 $dW$ 的右半边。**每一块写自己那几列，写完就是最终结果，块与块之间互不相干**。这正是融合算子擅长的「边收边算」模式。
+
+::: {.callout-note collapse="true"}
+## 如果保存的是输入（按 token 切），会怎样
+
+按 token 切，就是把 $x$ 按**行**切开。而行下标 $t$ 恰好是公式里被求和的那一维：
+
+$$
+dW[o, i] = \underbrace{\sum_{t \in \text{rank0 的 token}} dy[t, o] \cdot x[t, i]}_{\text{部分和}}
++ \underbrace{\sum_{t \in \text{rank1 的 token}} dy[t, o] \cdot x[t, i]}_{\text{部分和}}.
+$$
+
+每到一块 token，它都会给 $dW$ 的**每一个元素**贡献一部分，必须把各块的结果累加起来才是最终结果。
+
+这条路其实走得通：`fused_all_gather_matmul` 有一个专门的分支，处理沿最后一维聚齐的情况（`gather_dim` 等于最后一维时进入）。把 `x_shard_m` 转置后沿 token 聚齐，就会走到这里。它用 `addmm_` 把每一块累加到同一个输出上：
+
+```python
+if first:
+    torch.ops.aten.mm.out(shard, B_shard[rank], **kwargs, out=out)
+else:
+    out.addmm_(shard, B_shard[rank])    # 累加到同一个输出
+```
+
+代价是：所有块都写同一个输出，只能靠 event 一块接一块地串行计算；需要返回聚齐结果时，还要多做一次 `cat`（源码注释说这条路径 "inefficient"）。按输入特征切就没有这些问题，每一块写自己那几列，块与块之间互不依赖。这两条路径实际差多少，我没有测过。
+:::
+
+::: {.callout-note collapse="true"}
+## 代码里为什么会出现转置
+
+torchtitan 用的是 `fused_all_gather_matmul` 的默认路径（`gather_dim=0`）：**沿第 0 维（行）聚齐 A，然后算 A 乘以 B，每一块 A 写出结果里对应的那几行**。可我们需要的是「按列聚齐 x，每块写 $dW$ 的几列」。
+
+把所有东西转置一下，列就变成了行：$x$ 的列变成 $x^\top$ 的行，$dW$ 的列变成 $dW^\top$ 的行，并且 $dW^\top = x^\top dy$。所以代码先把 `x_shard_k` 转置成 $[D_\text{in}/R, T]$，交给融合算子算出 $dW^\top$，最后再转置回来：
+
+```python
+_, [grad_w_T] = fused_all_gather_matmul(x_shard_k.T.contiguous(), [grad_y], 0, group_name)
+grad_w = grad_w_T.T.contiguous()
+```
+
+这两次转置只是为了让计算落到这条默认路径上，计算的内容和上面的公式完全一样。
+:::
+
+**backward** 的两部分梯度各用一个融合算子（下一篇会详细说到算子内部的实现）：
+
+| 梯度 | 公式 | 用的算子 |
+|---|---|---|
+| dgrad | $dx = \text{RS}(dy\, W)$ | `fused_matmul_reduce_scatter(dy, W)`：forward 的 AG 对应 backward 的 RS |
+| wgrad | $dW[o, i] = \sum_t dy[t, o]\, x[t, i]$ | `fused_all_gather_matmul(x_shard_kᵀ, [dy])`：把 x 按列（输入特征）重新聚齐 |
+
+### Row：`AsyncLinearReduceScatter`
+
+Row 的输入本来就是「所有 token、按特征切开」，所以简单一些：
+
+| | 做什么 | rank0 上的形状 |
+|---|---|---|
+| forward | `fused_matmul_reduce_scatter(x, w.T, "sum", 0, group_name)` | `h [16384, 384]` 变成 `y [8192, 256]` |
+| 保存 | **直接保存输入本身**，不需要重新切 | `h [16384, 384]` |
+| dgrad | `fused_all_gather_matmul(dy_shard, [w])`：把 dy 沿 token 聚齐，同时算出 dx | 顺带返回完整的 `dy [16384, 256]` |
+| wgrad | 用上一步返回的完整 dy，做一次普通的 GEMM：`mm(dyᵀ, h, out_dtype=fp32)` | `dW [256, 384]` |
+
+两个细节：
+
+- **合并部分和用的是 sum，不是 avg**。TP 的部分和是**同一个求和被拆开了**：把输入特征切成 $R$ 段，$y = \sum_{r=0}^{R-1} x_r W_r^\top$，各卡各算一段，真值只能是它们的和。avg 适用于 DP 那种「不同数据算出同一个量」的情况。
+- **bias 在 RS 之后才加**。bias 在每张卡上都一样，如果在 RS 之前加，求和后会被加 $R$ 次。同步版的做法是先把 bias 转成「部分和」的形式；Async 版直接在 RS 之后加一次，效果相同。Llama3 没有 bias。
+
+### 一张表看清对偶关系
+
+| | forward | backward 的 dgrad | backward 的 wgrad |
+|---|---|---|---|
+| Column | AG + GEMM | GEMM + RS | AG（沿输入特征）+ GEMM |
+| Row | GEMM + RS | AG + GEMM | 普通 GEMM，不需要通信 |
+
+forward 和 dgrad 正好交叉对应：Column 的 forward 是 Row 的 dgrad，反过来也一样。所以整个 Async TP，只用了 `fused_all_gather_matmul` 和 `fused_matmul_reduce_scatter` 这两个算子。
+
+## 显存：反向需要保存什么
+
+反向算 wgrad 时要用到这个投影的输入 $x$（见上面的公式），所以 forward 必须给反向留一份 $x$。问题是留多少。
+
+Async 版遵循一条统一的规则：**每个投影只保存完整输入的 $1/R$，也就是「所有 token × 本卡负责的那一份输入特征」**。以 debugmodel、TP=2、rank0、bf16 为例^[这张表只统计 wgrad 需要的输入 $x$，不包含投影的输出、SwiGLU 的中间结果等其他激活，所以「合计」不是整层的激活显存。表中的数字都是按形状和代码推算的，没有实测，其中同步版一列假设使用默认的 remat 策略。]：
+
+| 投影 | 类型 | 完整输入（所有 token × 所有输入特征） | rank0 保存的部分 | Async 版 | 同步版（默认 remat 策略） |
+|---|---|---|---|---|---|
+| wqkv | Column | `[16384, 256]`：norm 之后的 hidden | 特征 0 到 127：`[16384, 128]` | 4 MiB | 8 MiB |
+| wo | Row | `[16384, 256]`：16 个 head 的 attention 输出 | 本卡的 8 个 head：`[16384, 128]` | 4 MiB | 4 MiB |
+| w13 | Column | `[16384, 256]`：norm 之后的 hidden | 特征 0 到 127：`[16384, 128]` | 4 MiB | 8 MiB |
+| w2 | Row | `[16384, 768]`：SwiGLU 的输出 | 本卡的 384 个特征：`[16384, 384]` | 12 MiB | 12 MiB |
+| 合计 | | | | **24 MiB** | **32 MiB** |
+
+第二维一会是 128、一会是 384，是因为各个投影的**输入特征数**不同：前三个的输入都是 256 维，w2 的输入是 FFN 的中间维 768，各自除以 $R = 2$。权重只是被引用，不额外占显存。
+
+Column 和 Row 的区别在于，这一份「$1/R$」是怎么来的：
+
+- **Row 不需要做任何事。** 它的输入本来就是「所有 token、按特征切开」，直接保存输入本身就行，同步版和 Async 版保存的东西一样。
+- **Column 要专门切一次。** 它的输入是按 token 切开的，forward 里先聚齐成 `x_full [16384, 256]`，再按特征切出本卡那一份 `x_shard_k`。同步版（默认 remat 策略下）保存的是聚齐后的整份 `x_full`，是 Async 版的 2 倍；要降到 4 MiB，它得把 AG 那一步交给激活重算，在反向时重新 AG 一次。
+
+Async 版省下的这部分显存，代价是反向的 wgrad 要把 $x$ 按列重新聚齐一次。不过这次通信同样被藏进了 GEMM 里。
+
+## 代价与限制
+
+Async TP 不是免费的：
+
+| 限制 | 原因 |
+|---|---|
+| 必须开 SP | 不开 SP 就没有 AG / RS 可以拆 |
+| TP 组必须在同一台机器内，并且卡之间能直接 P2P 访问（最好是 NVLink） | 依赖直接读写对方的显存 |
+| 形状太小时可能反而变慢 | 切块之后每块 GEMM 太小，加上同步开销，得不偿失 |
+| 和同步版不是 bitwise 一致 | reduce-scatter 的求和顺序不同（第 2 篇细讲） |
+| 不支持 LoRA、量化线性层，不支持 `inplace_wgrad_accum` | 融合算子绕过了 `_linear`，wgrad 也在算子内部完成 |
+| 激活重算只能把整个投影当成一个 region | 同步版能分开控制 AG 和 GEMM，Async 版合成了一个 |
+| 反向多了通信：每个 block 多 2 次 AG | 每个 Column 的 wgrad 都要把 $x$ 重新聚齐一次。同步版（默认 remat 策略）保存了聚齐后的 $x$，不需要这一步 |
+| reduce-scatter 需要额外的临时显存 | 融合算子要先收齐 $R$ 份部分和，再在本地求和，所以临时张量是输出的 $R$ 倍。以 w2 的 forward 为例，临时张量是 `[16384, 256]`，输出是 `[8192, 256]`。此外，每个通信组还有一块常驻的共享 buffer |
+
+## 小结
+
+- Async TP 的核心是**把矩阵乘法按行拆开**：AG 那一侧先算手里有的块，RS 那一侧先算别人要的块，通信就能藏到计算后面。
+- torchtitan 用 **config transform 换掉节点类型** 来启用它。参数切分、包装层、checkpoint 格式都不变，变的只是 Column / Row 的 forward。
+- 整套实现只用了**两个融合算子**。Column 和 Row 的 forward、backward 正好交叉对应。
+- `x_shard_k` 按输入特征切，是因为 $dW$ 的第 $i$ 列只用到 $x$ 的第 $i$ 列，这样反向的 wgrad 也能「每到一块就写出 $dW$ 的那几列」。
+
+还有一个问题没回答：**融合算子内部到底是怎么做到「边收边算」的？** 卡与卡之间怎么直接读对方的显存，怎么知道对方已经准备好了，reduce-scatter 为什么要用 all-to-all 加本地求和来实现？这是下一篇的内容。
+
+
+## 参考文献
+
+::: {#refs}
+:::
