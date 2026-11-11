@@ -1,0 +1,29 @@
+```{=html}
+<svg viewBox="0 0 680 215" width="100%" role="img" aria-labelledby="fig-symm-title" style="display:block; max-width:680px; margin:0 auto;">
+<title id="fig-symm-title">每张 GPU 各有一块大小相同的 buffer 和 signal pad，互相映射之后可以直接读写对方的内存</title>
+<defs>
+<marker id="sy-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" orient="auto-start-reverse"><path d="M2 1L8 5L2 9" fill="none" stroke="#1D9E75" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker>
+</defs>
+<g stroke-width="1.2">
+<rect x="20" y="30" width="270" height="130" rx="8" fill="currentColor" fill-opacity="0.05" stroke="currentColor" stroke-opacity="0.5"/>
+<rect x="390" y="30" width="270" height="130" rx="8" fill="currentColor" fill-opacity="0.05" stroke="currentColor" stroke-opacity="0.5"/>
+<rect x="40" y="106" width="230" height="40" rx="5" fill="#1D9E75" fill-opacity="0.2" stroke="#1D9E75"/>
+<rect x="410" y="106" width="230" height="40" rx="5" fill="#1D9E75" fill-opacity="0.2" stroke="#1D9E75"/>
+<rect x="40" y="62" width="230" height="34" rx="5" fill="#EF9F27" fill-opacity="0.18" stroke="#EF9F27"/>
+<rect x="410" y="62" width="230" height="34" rx="5" fill="#EF9F27" fill-opacity="0.18" stroke="#EF9F27"/>
+</g>
+<g fill="currentColor" font-size="14" font-weight="bold" text-anchor="middle">
+<text x="155" y="52">GPU 0</text>
+<text x="525" y="52">GPU 1</text>
+</g>
+<g fill="currentColor" font-size="13" text-anchor="middle" dominant-baseline="central">
+<text x="155" y="126">buffer 0</text>
+<text x="525" y="126">buffer 1</text>
+<text x="155" y="79">signal pad 0</text>
+<text x="525" y="79">signal pad 1</text>
+</g>
+<line x1="274" y1="126" x2="406" y2="126" stroke="#1D9E75" stroke-width="2" marker-start="url(#sy-arrow)" marker-end="url(#sy-arrow)"/>
+<text x="340" y="116" fill="#1D9E75" font-size="13" font-weight="bold" text-anchor="middle">直接读写</text>
+<text x="340" y="190" fill="currentColor" fill-opacity="0.8" font-size="13" text-anchor="middle">rendezvous 之后，每张卡都有一张地址表，可以访问组内每一张卡的 buffer 和 signal pad</text>
+</svg>
+```

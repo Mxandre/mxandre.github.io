@@ -1,0 +1,49 @@
+```{=html}
+<svg viewBox="0 0 680 150" width="100%" role="img" aria-labelledby="fig-ag-title" style="display:block; max-width:680px; margin:0 auto;">
+<title id="fig-ag-title">R 等于 4 时 rank0 上 all-gather 流水线的两条 stream：先上传并同步，然后拉取和计算交替进行</title>
+<g fill="currentColor" fill-opacity="0.06">
+<rect x="90" y="24" width="570" height="30"/>
+<rect x="90" y="64" width="570" height="30"/>
+</g>
+<g fill="currentColor" fill-opacity="0.8" font-size="13" text-anchor="end" dominant-baseline="central">
+<text x="82" y="39">current</text>
+<text x="82" y="79">backend</text>
+</g>
+<g stroke-width="1">
+<rect x="90" y="24" width="32" height="30" rx="3" fill="currentColor" fill-opacity="0.18" stroke="currentColor" stroke-opacity="0.5"/>
+<rect x="122" y="24" width="16" height="30" rx="3" fill="#EF9F27" fill-opacity="0.35" stroke="#EF9F27"/>
+<rect x="138" y="24" width="110" height="30" rx="3" fill="#7F77DD" fill-opacity="0.25" stroke="#7F77DD"/>
+<rect x="248" y="24" width="60" height="30" rx="3" fill="#1D9E75" fill-opacity="0.25" stroke="#1D9E75"/>
+<rect x="358" y="24" width="110" height="30" rx="3" fill="#7F77DD" fill-opacity="0.25" stroke="#7F77DD"/>
+<rect x="468" y="24" width="40" height="30" rx="3" fill="currentColor" fill-opacity="0.18" stroke="currentColor" stroke-opacity="0.5"/>
+<rect x="578" y="24" width="16" height="30" rx="3" fill="#EF9F27" fill-opacity="0.35" stroke="#EF9F27"/>
+<rect x="138" y="64" width="60" height="30" rx="3" fill="#1D9E75" fill-opacity="0.25" stroke="#1D9E75"/>
+<rect x="248" y="64" width="110" height="30" rx="3" fill="#7F77DD" fill-opacity="0.25" stroke="#7F77DD"/>
+<rect x="358" y="64" width="60" height="30" rx="3" fill="#1D9E75" fill-opacity="0.25" stroke="#1D9E75"/>
+<rect x="468" y="64" width="110" height="30" rx="3" fill="#7F77DD" fill-opacity="0.25" stroke="#7F77DD"/>
+</g>
+<g fill="currentColor" font-size="12" text-anchor="middle" dominant-baseline="central">
+<text x="106" y="39">mv</text>
+<text x="130" y="39">b</text>
+<text x="193" y="39">算本地块</text>
+<text x="278" y="39">拉 2</text>
+<text x="413" y="39">算块 2</text>
+<text x="488" y="39">填回</text>
+<text x="586" y="39">b</text>
+<text x="168" y="79">拉 1</text>
+<text x="303" y="79">算块 1</text>
+<text x="388" y="79">拉 3</text>
+<text x="523" y="79">算块 3</text>
+</g>
+<g font-size="12" fill="currentColor" fill-opacity="0.8" dominant-baseline="central">
+<rect x="90" y="116" width="12" height="12" rx="2" fill="#1D9E75" fill-opacity="0.35" stroke="#1D9E75"/>
+<text x="108" y="122">通信（读别的卡）</text>
+<rect x="230" y="116" width="12" height="12" rx="2" fill="#7F77DD" fill-opacity="0.35" stroke="#7F77DD"/>
+<text x="248" y="122">GEMM</text>
+<rect x="310" y="116" width="12" height="12" rx="2" fill="#EF9F27" fill-opacity="0.4" stroke="#EF9F27"/>
+<text x="328" y="122">barrier</text>
+<rect x="400" y="116" width="12" height="12" rx="2" fill="currentColor" fill-opacity="0.25" stroke="currentColor" stroke-opacity="0.5"/>
+<text x="418" y="122">本卡内拷贝</text>
+</g>
+</svg>
+```

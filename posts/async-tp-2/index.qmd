@@ -1,0 +1,423 @@
+---
+title: "Async TP 拆解（2）：融合算子里到底发生了什么"
+subtitle: "从「边算边收」这个目标出发，推出 stream、symmetric memory、barrier 和双缓冲"
+description: "上一篇讲了 Async TP 的思路和 torchtitan 的接入方式。这一篇钻进 PyTorch 的融合算子内部：要做到边收边算，需要哪些零件，算子又是怎么把它们拼起来的。"
+date: "2026-11-11"
+categories: [distributed-training, tensor-parallelism, torchtitan]
+bibliography: references.bib
+---
+
+::: {.callout-note}
+English version: [Read in English](en.qmd)
+
+这是 Async TP 系列的第 2 篇。[第 1 篇](../async-tp/index.qmd)讲了思路、torchtitan 的接入方式，以及 Column / Row 的前向和反向。这一篇接着回答它留下的问题：`fused_all_gather_matmul` 和 `fused_matmul_reduce_scatter` 内部到底是怎么做到「边收边算」的。
+
+文中 Python 代码对应 PyTorch 2.16 nightly（[`a183c26`](https://github.com/pytorch/pytorch/tree/a183c26ba18a214a0bf1d340ebda15a423be7a67)）。如果发现写错的地方，欢迎在文末评论区指出。
+:::
+
+::: {.callout-tip}
+## 阅读建议
+符号和第 1 篇一致：$R$ 是 TP 的卡数，$T$ 是 token 总数，$D$ 是 hidden 维度，$D_\text{in}$、$D_\text{out}$ 是某个线性层完整的输入、输出特征数。例子大多用 $R = 2$ 或 $R = 4$，形状取自 Llama3 debugmodel（$T = 16384$，$D = 256$），都是 **rank0 上的本地形状**。
+:::
+
+## 开始之前：四个概念
+
+读这部分源码时，我卡住的地方几乎都和四个概念有关：stream、symmetric memory、barrier、channel。先把它们讲清楚，后面的代码就顺了。
+
+### stream：GPU 的任务队列
+
+CPU 不会亲自等 GPU 算完。调用 `torch.mm` 时，CPU 只是把一个任务放进队列，马上就返回了。这个队列就是 **stream**：
+
+- **同一条 stream 内严格按顺序执行**，前一个任务做完，后一个才开始；
+- **不同 stream 之间互不等待**，只要硬件资源够，就能同时执行。
+
+如果需要两条 stream 之间有先后关系，可以用 `a.wait_stream(b)`：a 上之后提交的任务，要等 b 上已经提交的任务全部完成。
+
+有一点后面会反复用到：**`wait_stream` 能规定「a 必须等 b 做完」，但代价是两者不能重叠。如果想让两个任务同时跑，它们之间就不能有依赖，这时谁先被调度，程序没法控制。**
+
+### symmetric memory：能被组内每张卡直接读写的显存
+
+每张 GPU 上的进程是独立的，一个进程里的显存地址，拿到另一个进程里没有意义。symmetric memory 解决的就是这件事：组里每张卡各申请一块**大小相同**的显存，然后互相映射，让每张卡都能直接读写别人的那一块（@fig-symm）。
+
+::: {#fig-symm}
+{{< include _fig-symm.qmd >}}
+
+symmetric memory 的结构。这不是「一块所有卡共用的显存」：物理上每张卡有自己的一块，只是互相映射之后，都能直接访问。signal pad 用来做同步，buffer 用来放数据。两者在同一次分配里，signal pad 排在前面，返回给用户的指针指向 buffer。
+:::
+
+Python 里拿到的是一个 `_SymmetricMemory` 对象，可以把它理解成一个句柄：里面有 `rank`、`world_size`，还有两张地址表 `buffer_ptrs` 和 `signal_pad_ptrs`。最常用的方法是 `get_buffer(r, shape, dtype)`：用第 $r$ 张卡的地址，套出一个张量视图。读写这个张量，就是在读写第 $r$ 张卡的显存。
+
+**这些地址是怎么交换的？** 这里要用到 **store** 和 **rendezvous**。
+
+分布式训练启动时，rank0 会在 `MASTER_ADDR:MASTER_PORT` 上启动一个很小的 TCP 服务器，里面放着一个字典，所有进程都能 `set` 和 `get`，这就是 **TCPStore**（[`rendezvous.py`](https://github.com/pytorch/pytorch/blob/a183c26ba18a214a0bf1d340ebda15a423be7a67/torch/distributed/rendezvous.py#L178)）。可以把它想成一个公告板。整个任务只有一个 TCPStore，各个通信组靠 key 的前缀（`PrefixStore`）互相隔离。
+
+**rendezvous（会合）** 就是大家互相交换信息。由于地址只在自己的进程里有效，交换的不是地址，而是驱动导出的共享凭证（[`make_peer_alloc_info`](https://github.com/pytorch/pytorch/blob/a183c26ba18a214a0bf1d340ebda15a423be7a67/torch/csrc/distributed/c10d/symm_mem/CUDASymmetricMemory.cu#L948)）：
+
+1. 每张卡用 `cuMemCreate` 申请物理显存，再用 `cuMemExportToShareableHandle` 导出凭证。
+2. 大家在公告板上交换元信息（pid、大小、主机名等），并检查各卡的大小一致。
+3. 交换凭证。单机上凭证是一个文件描述符，它只在自己的进程里有意义，放到公告板上也没用，所以走 Unix domain socket，由操作系统转交（`SCM_RIGHTS`）。支持 fabric 的机器（比如跨主机的 NVL72）导出的是一段普通字节，可以走公告板。
+4. 拿到凭证后，用 `cuMemImportFromShareableHandle` 导入，再用 `cuMemAddressReserve`、`cuMemMap`、`cuMemSetAccess` 映射进自己的地址空间。
+
+::: {#fig-rdv}
+{{< include _fig-rdv.qmd >}}
+
+rank0 拿到 rank1 显存访问权的过程（handle 和 fd 的编号都是举例）。两边的 fd 和 handle 编号不同，但最终指向同一块物理显存。
+:::
+
+简单说：每个进程把自己的 handle 导出成 fd，经 Unix domain socket 送给别的进程；对方把 fd 换回自己的 handle，再映射成虚拟地址（@fig-rdv）。
+
+::: {.callout-note collapse="true"}
+## 为什么要绕一道 fd？
+
+因为 handle 是 CUDA 驱动发给本进程的编号，没法跨进程传递，需要一座桥。fd 的编号同样只在本进程有效，但操作系统提供了转交 fd 的通道：内核会在接收方新开一个 fd，指向同一个对象。Unix domain socket 就是同一台机器上两个进程之间的这条通道。
+
+所以公告板并不是所有东西的通道：单机上它传的是元信息，凭证走的是另一条路。另外，规模很大时 TCPStore 会过载，所以元信息和 fabric 凭证也可以改走 NCCL 的 all-gather，这个选项默认关闭。
+:::
+
+
+这些都只发生在初始化时，或者 buffer 需要扩容时：同一块分配对同一个组的 rendezvous 结果有缓存，后面再调用只是查表。训练过程中，数据走的是 NVLink，不再经过公告板。
+
+每个通信组缓存一块 workspace，不够大时才重新申请（[`get_symm_mem_workspace`](https://github.com/pytorch/pytorch/blob/a183c26ba18a214a0bf1d340ebda15a423be7a67/torch/distributed/_symmetric_memory/__init__.py#L109)）：
+
+```python
+tensor = _group_name_to_workspace_tensor.get(group_name)     # 查缓存
+size = tensor.numel() * tensor.element_size() if tensor is not None else 0
+if tensor is None or size < min_size:                        # 没有，或者不够大
+    tensor = _SymmetricMemory.empty_strided_p2p(             # 申请一块一维 uint8 的共享显存
+        (max(size, min_size),), [1], torch.uint8, device, group_name)
+    _group_name_to_workspace_tensor[group_name] = tensor
+return _SymmetricMemory.rendezvous(tensor)                   # 会合，返回句柄
+```
+
+它是一块「原始字节」，用的时候再用 `get_buffer` 套出需要的形状。在 debugmodel 的例子里，它一开始是 4 MiB（放 all-gather 的输入分片），遇到 reduce-scatter 时扩到 8 MiB，之后就一直复用。
+
+### barrier：大家都到了才放行
+
+问题来了：我怎么知道对方已经把数据写进 buffer 了？这就需要 **barrier**。
+
+signal pad 本质上是每张卡上的一个小整数数组。barrier 做两件事：去每张别的卡的信号板上「举手」，再等自己的信号板收齐所有人的举手。下面是 [`barrier_kernel`](https://github.com/pytorch/pytorch/blob/a183c26ba18a214a0bf1d340ebda15a423be7a67/torch/csrc/distributed/c10d/symm_mem/CUDASymmetricMemory-inl.cuh#L138) 的示意代码：
+
+```python
+def barrier(self, channel):                  # 示意；真实实现里每个 peer 一个 GPU 线程，并行执行
+    for peer in 其他每张卡:
+        cas(signal_pad[peer][R * channel + my_rank], 0, 1)     # 举手：把自己的格子从 0 改成 1
+        cas(signal_pad[my_rank][R * channel + peer], 1, 0)     # 等对方举手，并把格子清回 0
+```
+
+这里的 `cas` 是原子操作，会一直重试到成功。每个格子都是 0 → 1 → 0，所以 barrier 结束后信号板回到全 0，可以直接再用。
+
+两个要点：
+
+- **所有人都到齐才放行**，不存在「谁先到就先用谁的」。
+- **barrier 是排进当前 stream 的**。所以「我举手」意味着「这条 stream 上排在 barrier 之前的任务都做完了」。barrier 是所有卡之间的一次同步，所以只要把拷贝放在 barrier 前面，同步之后，每张卡都能读到我拷进 buffer 的数据。
+
+本质上，barrier 就是往当前 stream 里插入一个 kernel。每个进程都在自己当前的 stream 上执行一次 barrier，效果就是各卡上的这些 stream 在这个位置同步一次。这些 stream 分属不同进程，并不共享，它们靠 signal pad 互相等待。
+
+反过来，**同一张卡上别的 stream 里的 GEMM 和拷贝不会等它**。不过 barrier 和 barrier 之间有一个例外，下一节会讲。^[这里讲的是通用实现。硬件支持 multicast 时，`barrier()` 会换一个 kernel，本文不展开。]
+
+::: {.callout-note collapse="true"}
+## 为什么不用前面的 `wait_stream`？
+
+因为它管的是同一个进程里两条 stream 的先后，而这里要等的是别的进程。barrier 通过 signal pad 跨进程通信，等待发生在 GPU 上，不需要 CPU 参与。
+:::
+
+### channel：信号板上的不同行
+
+channel 就是信号板的行号：每行 $R$ 个格子，下标是 `R * channel + src`。一个 barrier 只使用其中一行。
+
+它要解决的问题是：不同用途的 barrier，信号不能混在一起。比如两条 stream 各发一个 barrier，如果共用一行，stream A 上 barrier 的举手可能被 stream B 上的 barrier 收到。所以 **channel 用来隔离不同用途的信号**。
+
+channel 编号由写代码的人自己选。这里还有一个隐含要求：**每张卡要按相同的顺序调用 barrier**。barrier 没有名字，信号板上也只记「举手了没有」，不记这是第几次。所以同一个 channel 上，各卡的第 1 次调用彼此配对，第 2 次调用彼此配对。如果某张卡漏掉一次，它后面的每一次都会和别人错开一位，放行的时机就错了。SPMD 下大家跑同一段代码，这一点自然满足。
+
+**这个版本还多了一层保护。** 同一张卡、同一个通信组的 barrier，即使发在不同的 stream 上，也会按发出的顺序一个接一个执行（[`GroupStreamGuard`](https://github.com/pytorch/pytorch/blob/a183c26ba18a214a0bf1d340ebda15a423be7a67/torch/csrc/distributed/c10d/symm_mem/GroupStreamGuard.hpp)）。它只让 barrier 之间排队，不影响 GEMM 和拷贝。[源码注释](https://github.com/pytorch/pytorch/blob/a183c26ba18a214a0bf1d340ebda15a423be7a67/torch/csrc/distributed/c10d/symm_mem/SymmetricMemory.hpp#L53)写明了，用不同的 channel 也不能让它们跨 stream 并发。也就是说，channel 分开的是信号，不是执行时间。后面讲 reduce-scatter 时会用到这一点。
+
+## 从目标推设计
+
+上一篇的结论是：对于 Column，我们想让每张卡**一边计算手里的 token，一边取别的卡上的 token**。从这个目标出发，一步步看需要什么。
+
+**第一，要有两条 stream。** 同一条 stream 上的任务只能串行，所以「取数据」和「算 GEMM」必须放在不同的 stream 上。
+
+**第二，要能拿到别的卡的数据，而且不占用计算单元。** NCCL 的 all-gather 是一个整体的 kernel，要么不做，要么全做完，没法拆开和 GEMM 穿插。所以需要一块能被组内每张卡直接读取的显存，这就是 symmetric memory。这样取数据就变成了一次普通的 `copy_`：从 `get_buffer(r, ...)` 拷到本地。`get_buffer` 返回的张量，设备写的是本卡，指针指向对方的显存，所以 PyTorch 把它当成同一张卡上的拷贝。连续且类型相同时，它走 `cudaMemcpyAsync`，由拷贝引擎完成，不占 SM（[官方介绍](https://discuss.pytorch.org/t/distributed-w-torchtitan-introducing-async-tensor-parallelism-in-pytorch/209487)）。这里是**拉取**，对方只负责把数据放进自己的 buffer，本卡自己去读。
+
+**第三，要知道对方的数据已经放好了。** 否则可能读到旧数据。所以「放数据」和「读数据」之间要有一次 barrier。
+
+**第四，buffer 要复用。** 下一次调用会覆盖这块 buffer，所以要确认别人已经读完了，才能写新数据。这又需要一次 barrier。
+
+把这些拼起来，就是 all-gather 这一侧的全部骨架。
+
+## 读算子：`fused_all_gather_matmul`
+
+### 它是怎么注册的
+
+`torch.ops.symm_mem.fused_all_gather_matmul` 不在 torchtitan 里，而在 PyTorch 的 [`_symmetric_memory/__init__.py`](https://github.com/pytorch/pytorch/blob/a183c26ba18a214a0bf1d340ebda15a423be7a67/torch/distributed/_symmetric_memory/__init__.py#L531)。它通过 `torch.library` 注册：
+
+```python
+lib = torch.library.Library("symm_mem", "DEF")          # 创建命名空间
+lib.define(                                             # 定义签名
+    "fused_all_gather_matmul(Tensor A, Tensor[] Bs, int gather_dim, str group_name, "
+    "*, bool return_A = True) -> (Tensor?, Tensor[])",
+    tags=[torch._C.Tag.needs_fixed_stride_order])
+
+@torch.library.impl(lib, "fused_all_gather_matmul", "Meta")   # 只算形状，给 torch.compile 用
+def _fused_all_gather_matmul_fallback(...): ...
+
+@torch.library.impl(lib, "fused_all_gather_matmul", "CUDA")   # 输入在 CUDA 上时走这里
+def _fused_all_gather_matmul(...): ...
+```
+
+这里的 `"CUDA"` 是分发的 key，意思是「输入张量在 CUDA 上时用这个实现」，函数体本身是普通的 Python。**这个「新算子」没有写新的 GEMM kernel**：GEMM 用的是现成的 `aten.mm.out`，拷贝用的是 `copy_`，它做的事情是**重新编排这些现成的操作**。
+
+调用时，CUDA 实现会在三条路径里选一条：native 路径（要手动打开，且只适用于特定大小）、multimem 路径（要求不返回聚齐后的输入，torchtitan 用不到），以及默认路径。我们走的是默认路径。
+
+### 准备输出
+
+默认路径先把输出分配好，再切成视图（[`_fused_all_gather_matmul_impl`](https://github.com/pytorch/pytorch/blob/a183c26ba18a214a0bf1d340ebda15a423be7a67/torch/distributed/_symmetric_memory/__init__.py#L643)，简化后）：
+
+```python
+# A_shard_flat: [T/R, D_in]，本卡的 token 分片；B: [D_in, D_out/R]，本卡那一片权重
+A_flat = A_shard_flat.new_empty(T, D_in)               # 将来的 x_full: [T, D_in]
+outputs = [A_flat.new_empty(T, D_out / R)]             # 将来的 y: [T, D_out/R]
+output_shards = [outputs[0].chunk(R)]                  # R 段视图，每段 [T/R, D_out/R]，和 outputs 共用同一块显存
+
+def default_consumer(shard, rank):                     # 拿到来自 rank 的数据之后做什么
+    torch.ops.aten.mm.out(shard, B, out=output_shards[0][rank])
+```
+
+`aten.mm.out` 是 `mm` 的一个重载版本：结果直接写进给定的张量，不新申请内存。而 `chunk` 得到的只是视图，所以写进 `output_shards[0][r]`，就是写进最终结果的第 $r$ 段。每块算完就已经在正确的位置上，全程不需要 `cat`。
+
+### 流水线
+
+核心在 [`_pipelined_multi_all_gather_and_consume`](https://github.com/pytorch/pytorch/blob/a183c26ba18a214a0bf1d340ebda15a423be7a67/torch/distributed/_symmetric_memory/__init__.py#L162)。去掉检查之后，主干只有这些：
+
+```python
+symm_mem = get_symm_mem_workspace(group_name, min_size=...)
+symm_mem.barrier(channel=0)                            # ① 别人都读完上一次的数据了
+backend_stream.wait_stream(current_stream)
+
+copy_shard(dst=local_p2p_bufs, src=shard)              # ② 把自己的分片放进 buffer（mv）
+symm_mem.barrier(channel=1)                            # ③ 大家都放好了
+backend_stream.wait_stream(current_stream)
+
+shard_consumer(shard, rank)                            # ④ 马上算本地这块
+
+for step in range(1, group_size):                      # ⑤ 逐个处理别的卡的数据
+    stream = current_stream if step % 2 == 0 else backend_stream
+    remote_rank = (step + rank) % group_size
+    with stream:
+        copy_shard(dst=shards[remote_rank], src=get_p2p_bufs(remote_rank))   # 拉取（cp）
+        shard_consumer(shards[remote_rank], remote_rank)                     # 拉完就算
+
+if ag_out_needed:                                      # ⑥ 把自己的分片也填进 x_full
+    stream = current_stream if group_size % 2 == 0 else backend_stream
+    with stream:
+        copy_shard(dst=shards[rank], src=shard)
+
+current_stream.wait_stream(backend_stream)             # ⑦ 汇合两条 stream
+symm_mem.barrier(channel=0)                            # ⑧ 大家都读完了
+```
+
+$R = 4$ 时，rank0 的时间线如 @fig-ag 所示。
+
+::: {#fig-ag}
+{{< include _fig-ag.qmd >}}
+
+$R = 4$ 时 rank0 上的 all-gather 流水线（示意，长度不代表真实比例）。每次拉取都落在另一条 stream 的 GEMM 期间。barrier 放行之前，两条 stream 上的工作都不能读别的卡的数据。图中假设一块 GEMM 能占满 SM，所以 GEMM 依次执行，拉完之后可能要等一段。这个等待来自硬件资源，不是代码要求的：SM 有空闲时，两条 stream 上的 GEMM 可以重叠。
+::: 
+
+下面是这段代码里几个值得细看的地方。
+
+**为什么 ④ 要等 ③ 的 barrier？** 本地那块 GEMM 根本不需要别人的数据，看起来可以在上传的同时就开始算。这里要分开两件事：
+
+- **barrier 本身是为了正确性**：大家都把数据放好，才能去读。
+- **把 mv 和 barrier 排在第一块 GEMM 之前，是因为调度顺序不可控。** 理想情况下，它们可以和第一块 GEMM 重叠。但 GPU 不保证两条 stream 谁先执行。一块大 GEMM 一旦占满 SM，barrier 这个小 kernel 就可能要排到它后面，这张卡的「举手」就被推迟了整整一块 GEMM 的时间，而其他卡都要等它。
+
+  源码注释画了这几种情况，结论是：「我们还没找到办法保证 mv 和 b 能和第一块计算重叠，或者排在它前面，所以为了避免更差的情况，目前放弃这部分重叠。」这是用一点重叠，换来稳定、可预测的执行。
+
+**两条 stream 交替，还有一个附带的好处。** 每块 GEMM 比完整的 GEMM 小，可能填不满 SM。两条 stream 上的 GEMM 可以有一段时间同时运行，把空闲的 SM 用上。注释称之为减轻 quantization inefficiency。
+
+**为什么按 `(step + rank) % R` 的顺序读？** 这样在同一个 step，每张卡读的都是不同的对象：rank0 读 rank1，rank1 读 rank2，以此类推，不会所有人同时去读同一张卡，从而让带宽堵在一张卡上。
+
+**⑥ 为什么要按奇偶选 stream？** 这次拷贝不着急，它特意选最后一步**没有用到**的那条 stream，让拷贝和最后一块 GEMM 重叠。
+
+**三次 barrier 各管什么？**
+
+| barrier | 放行时保证 |
+|---|---|
+| ① 开头 | 上一次使用这块 buffer 的人都读完了，可以写 |
+| ③ 上传之后 | 这一次大家都放好数据了，可以读 |
+| ⑧ 结尾 | 这一次大家都读完了，下一次可以写 |
+
+::: {.callout-note collapse="true"}
+
+## 一点小的疑问
+这三次 barrier 都在 current stream 上，严格按顺序执行，信号不会混在一起，所以这里其实只用一个 channel 应该也够。我对于中间那次用 channel 1 的写法觉得可能是偏保守的写法，如果有读者知道其中的原因，欢迎在评论中交流。
+:::
+
+## 反过来：`fused_matmul_reduce_scatter`
+
+上一篇提到，Row 的 forward 和 Column 的 dgrad 都用这个算子。目标是：每张卡得到自己负责的那些 token 的最终结果，而这个结果是 $R$ 张卡的部分和加起来。
+
+以 Row 的 forward 为例，rank0 要的是：
+
+$$
+y[\text{rank0 的 token}] = \underbrace{h_0[\text{rank0 的 token}]\, W_0^\top}_{\text{rank0 算}} + \underbrace{h_1[\text{rank0 的 token}]\, W_1^\top}_{\text{rank1 算，rank0 来取}}.
+$$
+
+所以每张卡都要**为别的卡生产部分和**。这个算子把它做成了「all-to-all 加本地求和」。
+
+### 流水线
+
+核心在 [`_pipelined_produce_and_all2all`](https://github.com/pytorch/pytorch/blob/a183c26ba18a214a0bf1d340ebda15a423be7a67/torch/distributed/_symmetric_memory/__init__.py#L341)，主干如下：
+
+```python
+out_chunks = output.chunk(group_size)                  # 第 r 段放「rank r 为我算的部分和」
+symm_mem = get_symm_mem_workspace(group_name, min_size=一块部分和的大小 * 2)
+
+for step in range(1, group_size):
+    remote_rank = (rank - step) % group_size           # 这一步从谁那里拉
+    if step % 2 == 0:
+        stream, p2p_buf, remote_p2p_buf = current_stream, 本卡的 buf1, 对方的 buf1
+    else:
+        stream, p2p_buf, remote_p2p_buf = backend_stream, 本卡的 buf0, 对方的 buf0
+    with stream:
+        if step == 2:
+            torch.cuda._sleep(100)
+        chunk_producer((rank + step) % group_size, p2p_buf)   # 给 rank+step 生产部分和
+        symm_mem.barrier(channel=step % 2)                    # 大家都写好了
+        out_chunks[remote_rank].copy_(remote_p2p_buf)         # 拉取对方为我算的那块
+        symm_mem.barrier(channel=step % 2)                    # 大家都读完了
+
+chunk_producer(rank, out_chunks[rank])                 # 最后算自己那块，直接写进输出
+current_stream.wait_stream(backend_stream)
+symm_mem.barrier(channel=0)
+```
+
+$R = 4$ 时，rank0 的时间线如 @fig-rs 所示。
+
+::: {#fig-rs}
+{{< include _fig-rs.qmd >}}
+
+$R = 4$ 时 rank0 上的 reduce-scatter 流水线（示意，按代码推出，不是实测 trace）。奇数步在 backend stream 上使用 buf0，偶数步在 current stream 上使用 buf1。current 上的 GEMM 算完后有一段空档：它的 barrier 要等 backend 上一次 barrier 结束。开头和结尾的 barrier 没有画出。
+:::
+
+**为什么先算别人要的块？** 这样对方能尽早开始拉；自己那块放到最后，正好和等待、拉取的时间重叠。
+
+**谁给谁，是怎么对上的？** 第 $s$ 步，rank $r$ 生产给 $(r+s) \bmod R$，同时从 $(r-s) \bmod R$ 拉取。这两个映射互逆，所以 rank0 去拉的那块，恰好是对方这一步专门为 rank0 算的：
+
+| step | rank0 生产给 | rank0 从谁拉 | 对方这一步生产给 |
+|---|---|---|---|
+| 1 | rank1 | rank3 | $(3+1) \bmod 4 = 0$ |
+| 2 | rank2 | rank2 | $(2+2) \bmod 4 = 0$ |
+| 3 | rank3 | rank1 | $(1+3) \bmod 4 = 0$ |
+
+每一步都是一个一一对应，每张卡正好发一份、收一份，走完 $R-1$ 步就收齐了。
+
+**为什么需要两块 buffer？** 这就是代码里 `* 2` 的来源。这里和 all-gather 不一样：all-gather 只放一次数据，大家都读同一份；而 reduce-scatter **每一步都要生产新的数据**，并且相邻两步在不同的 stream 上，可能同时进行。如果只有一块 buffer，下一步可能会覆盖别人还没读走的数据。
+
+有了两块 buffer，相邻两步写的是不同的 buffer。而同一块 buffer 被再次写入（比如 step 1 和 step 3）时一定是安全的：两者在同一条 stream 上，并且 step 1 结尾的第二次 barrier 已经保证了大家都读完了。
+
+**stream、buffer、channel 三者是绑在一起的：**
+
+| step 的奇偶 | stream | buffer | channel |
+|---|---|---|---|
+| 奇数 | backend | buf0 | 1 |
+| 偶数 | current | buf1 | 0 |
+
+这段 Python 的设计是两条互相独立的流水线，所以两条 stream 用不同的 channel，信号互不干扰。Python 源码注释里的理想时间线上，两条 stream 的 barrier 和拷贝是交错进行的。
+
+但在这个版本的 CUDA 后端里，`GroupStreamGuard` 让一张卡上的 barrier 按发出顺序执行：step 2 的第一次 barrier，要等 step 1 的第二次 barrier 结束。所以 barrier 和拷贝其实排成了一条线（@fig-rs）。GEMM 不受影响，它和另一条 stream 上的拷贝仍然重叠，而这正是这条流水线要的效果。^[barrier 串行是源码注释写明的，@fig-rs 的时间线是我根据这个逻辑画的其中一种可能的执行顺序。]
+
+**`torch.cuda._sleep(100)` 是干什么的？** 当时看到这一行我有一些不知所以，实际上这与我们前面提到的多个 stream 的执行顺序不确定直接相关。每张卡上，current 和 backend 各有一个 GEMM 可以执行，GPU 先调度哪一个是不确定的。而 step 1 的 barrier 要等所有卡的 backend 都算完。如果 rank0 先跑 backend、rank1 先跑 current，rank1 的举手就晚了一整块 GEMM，大家都要等它。
+
+CUDA 没有提供控制两条独立 stream 调度顺序的接口，于是作者用了一个变通办法：在 current 上插一个极短的 sleep kernel，让 backend 的 GEMM 大概率先被调度。只要第一次的顺序在所有卡上一致，后面就很难再错开。这是一个经验技巧，不是严格的保证。
+
+### 本地求和
+
+收齐之后，`output` 的 $R$ 段里放着 $R$ 份部分和，最后调用 [`reduce_partials`](https://github.com/pytorch/pytorch/blob/a183c26ba18a214a0bf1d340ebda15a423be7a67/torch/distributed/_symmetric_memory/__init__.py#L459) 把它们加起来。
+
+## 两种 reduce-scatter
+
+读到这里我有一个疑问：reduce-scatter 为什么要写成 all-to-all 加本地求和？于是我去查了下有没有其他的 reduce-scatter 的实现方法，发现 NCCL 常用的环形算法，是一边传一边加的。
+
+| | 环形 | all-to-all + 本地求和 |
+|---|---|---|
+| 做法 | 部分和沿着环传递，每一跳加上自己的那份，转完一圈就是最终结果 | 每张卡把属于 rank $j$ 的部分和交给 rank $j$，全部收齐后在本地加一次 |
+| 每张卡收发的数据量 | 各 $(R-1)/R$ 份 | **一样** |
+| 传输之间的依赖 | 下一跳要等上一跳加完 | 每一块互相独立 |
+| 能否和生产部分和的 GEMM 流水 | 很难，每一跳都依赖前一跳的结果 | 能，算出一块就让对方来拉 |
+| 额外显存 | 只需要输出大小 | 要放下 $R$ 份部分和，是输出的 $R$ 倍 |
+| 舍入 | bf16 时，每一跳都可能舍入一次 | fp32 累加，只在最后舍入一次 |
+
+所以选择 all-to-all 的根本原因是：**它让每一块的传输互相独立，才能和 GEMM 交错执行。** 这也解释了第 1 篇里说的「和同步版不是 bitwise 一致」：求和的顺序和舍入的位置都不一样。
+
+要注意的是，这个优势来自**和计算重叠**，不是来自通信本身更快。如果前面没有可以重叠的 GEMM，单独比较两种 reduce-scatter，这种写法多出来的显存、reduce kernel 和 barrier 都是纯开销。
+
+## 单卡模拟实验
+
+我手上只有一张 RTX 4060 笔记本 GPU，Windows 系统，没有 NCCL，真正的 symmetric memory 算子跑不起来。所以我写了一个小脚本，只模拟「两条 stream 让拷贝和 GEMM 重叠」这个机制：
+
+- 把「别的卡上的分片」放在 pinned 内存里，「拉取」就是一次 H2D 拷贝，它同样由拷贝引擎完成；
+- 对比四种情况：只算 GEMM、只拷贝、同步（全部拷完再算）、Async（按默认路径的调度，切块、两条 stream 交替）。
+
+```python
+def async_(self):
+    current = torch.cuda.current_stream()
+    self.backend.wait_stream(current)
+    torch.mm(self.local, self.w_t, out=self.out_slices[0])
+    for step in range(1, self.world_size):
+        stream = current if step % 2 == 0 else self.backend
+        with torch.cuda.stream(stream):
+            self.x_slices[step].copy_(self.remote[step - 1], non_blocking=True)
+            torch.mm(self.x_slices[step], self.w_t, out=self.out_slices[step])
+    current.wait_stream(self.backend)
+```
+
+bf16，7 轮交替测量取中位数（笔记本 GPU 的频率会波动，单次测量不可靠），单位 ms：
+
+| 形状 | $R$ | 只算 GEMM | 只拷贝 | 同步 | Async | 加速比 |
+|---|---|---|---|---|---|---|
+| `[8192, 4096] @ [4096, 4096]` | 2 | 8.61 | 2.78 | 11.70 | 8.80 | 1.33x |
+| `[8192, 4096] @ [4096, 4096]` | 4 | 8.61 | 4.04 | 12.88 | 8.73 | 1.48x |
+| `[16384, 256] @ [256, 768]` | 2 | 0.22 | 0.34 | 0.63 | 0.50 | 1.25x |
+| `[16384, 256] @ [256, 768]` | 4 | 0.22 | 0.51 | 0.78 | 0.62 | 1.25x |
+
+**计算占主导时，通信几乎被完全藏住了。** 第二行里，同步版约等于计算加拷贝，Async 版只比单独的 GEMM 多 0.1 ms。
+
+**拷贝占主导时，收益有限。** 第三、四行里，能藏起来的只有计算，而且最后一块数据必须等它拷完才能开始算，这一块的计算是藏不住的。
+
+profiler 的 trace 也能看到重叠确实发生了（第二行的情况，单位 μs）：
+
+```
+stream 7 : [GEMM 本地 0-2228] [拷贝 2247-3578] [GEMM 块2 4127-6427]  [拷贝本地 8420-8529]
+stream 17: [拷贝 1-1307] [GEMM 块1 2024-4333] [拷贝 4387-5693] [GEMM 块3 6310-8632]
+```
+
+每次拷贝都落在另一条 stream 的 GEMM 期间。块 1 的 GEMM（2024 开始）和本地块的 GEMM（2228 结束）还有一段重叠，这就是前面说的计算和计算的重叠。每块 GEMM 用了 2.2 到 2.3 ms，略多于完整 GEMM 的四分之一（2.15 ms），这是切块带来的一点效率损失。
+
+另外，这个实验里 Async 和同步的输出完全相同（最大差值为 0）。至少在这台机器和这些形状上，按行切开的 GEMM 没有带来数值差异。
+
+这个模拟只验证了 stream 重叠这个机制，它**没有**覆盖：
+
+- 真正的 NVLink。这里的拷贝走 PCIe，约 11 GB/s，比 NVLink 慢得多，所以真实场景更接近「计算占主导」；
+- 跨卡的 barrier，以及「等最慢的那张卡」的影响；
+- reduce-scatter 一侧的双缓冲和 all-to-all。
+
+## 小结
+
+- 「边收边算」需要几样零件：**两条 stream** 让拷贝和计算同时进行，**symmetric memory** 让每张卡能直接读别人的数据，**barrier** 保证读写的先后，**channel** 把不同用途的 barrier 信号分开。
+- 融合算子**没有写新的 GEMM kernel**，它重新编排了 `aten.mm.out` 和 `copy_`。
+- all-gather 一侧：先放好数据，同步一次，然后本地块和远端块交替进行。
+- reduce-scatter 一侧：写成 all-to-all 加本地求和，让每块传输互相独立；因为每一步都要生产新数据，所以需要双缓冲。
+- 代码里很多看起来奇怪的地方，比如放弃重叠、插一个 sleep，都是因为**两条 stream 的调度顺序不可控**。
+
+### 一些开放的问题
+
+- `GroupStreamGuard` 为什么要让这些信号操作串行，我还没想明白。源码只写了它做什么，没写动机，我也没有查到引入它的 PR。
+-  all-gather 里中间那次 barrier 用 channel 1 的原因，是我的推断，不是源码注释明确说的。
+
+## 参考文献
+
+本文的算子实现都来自 PyTorch 源码，思路背景见 @wang2023overlap，框架见 @liang2025torchtitan。
+
+::: {#refs}
+:::

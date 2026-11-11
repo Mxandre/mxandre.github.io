@@ -1,0 +1,54 @@
+```{=html}
+<svg viewBox="0 0 680 200" width="100%" role="img" aria-labelledby="fig-rdv-title" style="display:block; max-width:680px; margin:0 auto;">
+<title id="fig-rdv-title">rank1 把 handle 导出成 fd，经 Unix domain socket 转交给 rank0，rank0 导入成自己的 handle 并映射成虚拟地址，最终指向 GPU 1 上的同一块物理显存</title>
+<defs>
+<marker id="rdv-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" orient="auto"><path d="M2 1L8 5L2 9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker>
+</defs>
+<g fill="currentColor" fill-opacity="0.05" stroke="currentColor" stroke-opacity="0.5" stroke-width="1.2">
+<rect x="16" y="12" width="226" height="112" rx="8"/>
+<rect x="352" y="12" width="312" height="112" rx="8"/>
+</g>
+<g fill="currentColor" font-size="14" font-weight="bold" text-anchor="middle">
+<text x="129" y="34">rank1 进程</text>
+<text x="508" y="34">rank0 进程</text>
+</g>
+<g stroke-width="1.2">
+<rect x="28" y="50" width="88" height="44" rx="5" fill="#7F77DD" fill-opacity="0.22" stroke="#7F77DD"/>
+<rect x="142" y="50" width="88" height="44" rx="5" fill="#EF9F27" fill-opacity="0.22" stroke="#EF9F27"/>
+<rect x="364" y="50" width="84" height="44" rx="5" fill="#EF9F27" fill-opacity="0.22" stroke="#EF9F27"/>
+<rect x="470" y="50" width="84" height="44" rx="5" fill="#7F77DD" fill-opacity="0.22" stroke="#7F77DD"/>
+<rect x="576" y="50" width="80" height="44" rx="5" fill="#1D9E75" fill-opacity="0.22" stroke="#1D9E75"/>
+</g>
+<g fill="currentColor" font-size="13" text-anchor="middle" dominant-baseline="central">
+<text x="72" y="72">handle 0xC</text>
+<text x="186" y="72">fd 41</text>
+<text x="406" y="72">fd 44</text>
+<text x="512" y="72">handle 0xB</text>
+<text x="616" y="72">虚拟地址</text>
+</g>
+<g stroke="currentColor" stroke-opacity="0.8" stroke-width="1.4" fill="none">
+<line x1="116" y1="72" x2="141" y2="72" marker-end="url(#rdv-arrow)"/>
+<line x1="230" y1="72" x2="363" y2="72" marker-end="url(#rdv-arrow)"/>
+<line x1="448" y1="72" x2="469" y2="72" marker-end="url(#rdv-arrow)"/>
+<line x1="554" y1="72" x2="575" y2="72" marker-end="url(#rdv-arrow)"/>
+</g>
+<g fill="currentColor" fill-opacity="0.8" font-size="12" text-anchor="middle">
+<text x="129" y="112">导出</text>
+<text x="459" y="112">导入</text>
+<text x="565" y="112">映射</text>
+<text x="297" y="42">Unix domain</text>
+<text x="297" y="61">socket</text>
+<text x="297" y="90">内核转交</text>
+</g>
+<g stroke="currentColor" stroke-opacity="0.6" stroke-width="1.2" stroke-dasharray="4 3" fill="none">
+<line x1="72" y1="94" x2="72" y2="152"/>
+<line x1="616" y1="94" x2="616" y2="152"/>
+</g>
+<rect x="16" y="152" width="648" height="34" rx="6" fill="currentColor" fill-opacity="0.1" stroke="currentColor" stroke-opacity="0.5" stroke-width="1.2"/>
+<text x="340" y="169" fill="currentColor" font-size="13" text-anchor="middle" dominant-baseline="central">GPU 1 上的同一块物理显存</text>
+<g fill="currentColor" fill-opacity="0.8" font-size="12">
+<text x="80" y="142">本地持有</text>
+<text x="608" y="142" text-anchor="end">经 NVLink 访问</text>
+</g>
+</svg>
+```

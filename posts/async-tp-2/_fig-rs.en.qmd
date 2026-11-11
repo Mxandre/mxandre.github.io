@@ -1,0 +1,48 @@
+```{=html}
+<svg viewBox="0 0 680 150" width="100%" role="img" aria-labelledby="en-fig-rs-title" style="display:block; max-width:680px; margin:0 auto;">
+<title id="en-fig-rs-title">The two streams of the reduce-scatter pipeline on rank0 with R = 4: each step produces a partial sum, synchronizes, pulls, and synchronizes again; barriers on both streams run in issue order</title>
+<g fill="currentColor" fill-opacity="0.06">
+<rect x="90" y="24" width="570" height="30"/>
+<rect x="90" y="64" width="570" height="30"/>
+</g>
+<g fill="currentColor" fill-opacity="0.8" font-size="13" text-anchor="end" dominant-baseline="central">
+<text x="82" y="39">current</text>
+<text x="82" y="79">backend</text>
+</g>
+<g stroke-width="1">
+<rect x="90" y="24" width="10" height="30" rx="2" fill="currentColor" fill-opacity="0.18" stroke="currentColor" stroke-opacity="0.5"/>
+<rect x="100" y="24" width="110" height="30" rx="3" fill="#7F77DD" fill-opacity="0.25" stroke="#7F77DD"/>
+<rect x="284" y="24" width="14" height="30" rx="2" fill="#EF9F27" fill-opacity="0.35" stroke="#EF9F27"/>
+<rect x="298" y="24" width="56" height="30" rx="3" fill="#1D9E75" fill-opacity="0.25" stroke="#1D9E75"/>
+<rect x="354" y="24" width="14" height="30" rx="2" fill="#EF9F27" fill-opacity="0.35" stroke="#EF9F27"/>
+<rect x="368" y="24" width="110" height="30" rx="3" fill="#7F77DD" fill-opacity="0.25" stroke="#7F77DD"/>
+<rect x="90" y="64" width="110" height="30" rx="3" fill="#7F77DD" fill-opacity="0.25" stroke="#7F77DD"/>
+<rect x="200" y="64" width="14" height="30" rx="2" fill="#EF9F27" fill-opacity="0.35" stroke="#EF9F27"/>
+<rect x="214" y="64" width="56" height="30" rx="3" fill="#1D9E75" fill-opacity="0.25" stroke="#1D9E75"/>
+<rect x="270" y="64" width="14" height="30" rx="2" fill="#EF9F27" fill-opacity="0.35" stroke="#EF9F27"/>
+<rect x="284" y="64" width="110" height="30" rx="3" fill="#7F77DD" fill-opacity="0.25" stroke="#7F77DD"/>
+<rect x="394" y="64" width="14" height="30" rx="2" fill="#EF9F27" fill-opacity="0.35" stroke="#EF9F27"/>
+<rect x="408" y="64" width="56" height="30" rx="3" fill="#1D9E75" fill-opacity="0.25" stroke="#1D9E75"/>
+<rect x="464" y="64" width="14" height="30" rx="2" fill="#EF9F27" fill-opacity="0.35" stroke="#EF9F27"/>
+</g>
+<g fill="currentColor" font-size="12" text-anchor="middle" dominant-baseline="central">
+<text x="155" y="39">for 2 → buf1</text>
+<text x="326" y="39">pull 2</text>
+<text x="423" y="39">own chunk</text>
+<text x="145" y="79">for 1 → buf0</text>
+<text x="242" y="79">pull 3</text>
+<text x="339" y="79">for 3 → buf0</text>
+<text x="436" y="79">pull 1</text>
+</g>
+<g font-size="12" fill="currentColor" fill-opacity="0.8" dominant-baseline="central">
+<rect x="90" y="116" width="12" height="12" rx="2" fill="#7F77DD" fill-opacity="0.35" stroke="#7F77DD"/>
+<text x="108" y="122">GEMM (partial sum)</text>
+<rect x="250" y="116" width="12" height="12" rx="2" fill="#1D9E75" fill-opacity="0.35" stroke="#1D9E75"/>
+<text x="268" y="122">comm (read peer)</text>
+<rect x="390" y="116" width="12" height="12" rx="2" fill="#EF9F27" fill-opacity="0.4" stroke="#EF9F27"/>
+<text x="408" y="122">barrier</text>
+<rect x="480" y="116" width="12" height="12" rx="2" fill="currentColor" fill-opacity="0.25" stroke="currentColor" stroke-opacity="0.5"/>
+<text x="498" y="122">sleep</text>
+</g>
+</svg>
+```

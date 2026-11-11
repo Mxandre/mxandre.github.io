@@ -1,0 +1,427 @@
+---
+title: "Inside Async TP (2): What Actually Happens Inside the Fused Operators"
+subtitle: "Starting from the goal of computing while receiving, and deriving streams, symmetric memory, barriers, and double buffering"
+description: "Part 1 covered the idea behind Async TP and how torchtitan plugs it in. This part goes inside PyTorch's fused operators: what pieces you need to compute while data is still arriving, and how the operators put them together."
+date: "2026-11-11"
+categories: [distributed-training, tensor-parallelism, torchtitan]
+bibliography: references.bib
+lang: en
+toc-title: "Contents"
+comments:
+  giscus:
+    repo: Mxandre/mxandre.github.io
+    language: en
+---
+
+::: {.callout-note}
+中文版：[阅读中文版](index.qmd)
+
+This is Part 2 of a series on Async TP. [Part 1](../async-tp/en.qmd) covered the idea, how torchtitan plugs it in, and the forward and backward passes of the Column and Row projections. This part answers the question it left open: how do `fused_all_gather_matmul` and `fused_matmul_reduce_scatter` actually compute while data is still arriving?
+
+The Python code in this post corresponds to PyTorch 2.16 nightly ([`a183c26`](https://github.com/pytorch/pytorch/tree/a183c26ba18a214a0bf1d340ebda15a423be7a67)). If you find a mistake, please point it out in the comments at the end.
+:::
+
+::: {.callout-tip}
+## How to read this post
+Symbols follow Part 1: $R$ is the number of GPUs in the TP group, $T$ is the total number of tokens, $D$ is the hidden dimension, and $D_\text{in}$, $D_\text{out}$ are the full input and output feature counts of a given linear layer. Most examples use $R = 2$ or $R = 4$, and shapes come from the Llama3 debugmodel ($T = 16384$, $D = 256$). All shapes are **local shapes on rank0**.
+:::
+
+## Before we start: four concepts
+
+When I read this part of the source code, almost every place I got stuck came back to four concepts: stream, symmetric memory, barrier, and channel. Once they are clear, the rest of the code reads smoothly.
+
+### Stream: the GPU's task queue
+
+The CPU does not wait for the GPU to finish. When you call `torch.mm`, the CPU just puts a task into a queue and returns immediately. That queue is a **stream**:
+
+- **Tasks within one stream run strictly in order**: the next one starts only after the previous one finishes.
+- **Different streams do not wait for each other**: as long as hardware resources allow, they can run at the same time.
+
+If you need an ordering between two streams, use `a.wait_stream(b)`: tasks submitted to a afterwards wait until every task already submitted to b has finished.
+
+One point comes up again and again later: **`wait_stream` can enforce "a must wait for b to finish", but then the two cannot overlap. If you want two tasks to run at the same time, there can be no dependency between them, and then the program cannot control which one gets scheduled first.**
+
+### Symmetric memory: GPU memory every GPU in the group can read and write directly
+
+The process on each GPU is independent, and a memory address from one process means nothing in another. Symmetric memory solves exactly this: each GPU in the group allocates a block of **the same size**, and the blocks are mapped into each other so that every GPU can read and write the others' blocks directly (@fig-symm).
+
+::: {#fig-symm}
+{{< include _fig-symm.en.qmd >}}
+
+The structure of symmetric memory. This is not "one block of memory shared by all GPUs": physically, each GPU has its own block, and after mapping they can all access each other directly. The signal pad is used for synchronization and the buffer holds data. Both come from the same allocation, with the signal pad in front; the pointer returned to the user points at the buffer.
+:::
+
+In Python you get a `_SymmetricMemory` object, which you can think of as a handle. It holds `rank`, `world_size`, and two address tables, `buffer_ptrs` and `signal_pad_ptrs`. The most commonly used method is `get_buffer(r, shape, dtype)`: it wraps GPU $r$'s address in a tensor view. Reading and writing that tensor means reading and writing GPU $r$'s memory.
+
+**How are these addresses exchanged?** This is where the **store** and **rendezvous** come in.
+
+When distributed training starts, rank0 starts a small TCP server at `MASTER_ADDR:MASTER_PORT`. It holds a dictionary that every process can `set` and `get`; this is the **TCPStore** ([`rendezvous.py`](https://github.com/pytorch/pytorch/blob/a183c26ba18a214a0bf1d340ebda15a423be7a67/torch/distributed/rendezvous.py#L178)). Think of it as a bulletin board. The whole job has a single TCPStore, and process groups are isolated from each other by key prefixes (`PrefixStore`).
+
+**Rendezvous** is everyone exchanging information. Because an address is only valid inside its own process, what gets exchanged is not addresses but shareable credentials exported by the driver ([`make_peer_alloc_info`](https://github.com/pytorch/pytorch/blob/a183c26ba18a214a0bf1d340ebda15a423be7a67/torch/csrc/distributed/c10d/symm_mem/CUDASymmetricMemory.cu#L948)):
+
+1. Each GPU allocates physical memory with `cuMemCreate` and exports a credential with `cuMemExportToShareableHandle`.
+2. Everyone exchanges metadata on the bulletin board (pid, sizes, hostname, and so on) and checks that the sizes match across GPUs.
+3. The credentials are exchanged. On a single machine the credential is a file descriptor. It only means something inside its own process, so putting it on the bulletin board is useless; instead it goes through a Unix domain socket and the operating system hands it over (`SCM_RIGHTS`). Machines with fabric support (such as an NVL72 spanning several hosts) export a plain sequence of bytes, which can go through the bulletin board.
+4. Each process imports the credentials it received with `cuMemImportFromShareableHandle`, then maps them into its own address space with `cuMemAddressReserve`, `cuMemMap`, and `cuMemSetAccess`.
+
+::: {#fig-rdv}
+{{< include _fig-rdv.en.qmd >}}
+
+How rank0 gains access to rank1's memory (the handle and fd numbers are made up). The fd and handle numbers differ between the two processes, but they end up pointing to the same physical memory.
+:::
+
+In short: each process exports its handle as an fd and sends it to the other processes over a Unix domain socket; the receiver turns the fd back into a handle of its own and maps it to a virtual address (@fig-rdv).
+
+::: {.callout-note collapse="true"}
+## Why the detour through an fd?
+
+A handle is a number the CUDA driver gives to one process, and it cannot be passed to another process, so we need a bridge. An fd's number is also only valid in its own process, but the operating system provides a way to hand fds over: the kernel opens a new fd in the receiving process that points to the same object. A Unix domain socket is that channel between two processes on the same machine.
+
+So the bulletin board is not the channel for everything: on a single machine it carries metadata, while the credentials take another path. Also, at very large scale the TCPStore gets overloaded, so the metadata and fabric credentials can instead go through an NCCL all-gather. This option is off by default.
+:::
+
+All of this happens only at initialization, or when the buffer needs to grow: the rendezvous result for a given allocation and group is cached, so later calls are just a table lookup. During training, data goes over NVLink and never touches the bulletin board again.
+
+Each process group caches one workspace and only reallocates it when it is too small ([`get_symm_mem_workspace`](https://github.com/pytorch/pytorch/blob/a183c26ba18a214a0bf1d340ebda15a423be7a67/torch/distributed/_symmetric_memory/__init__.py#L109)):
+
+```python
+tensor = _group_name_to_workspace_tensor.get(group_name)     # look up the cache
+size = tensor.numel() * tensor.element_size() if tensor is not None else 0
+if tensor is None or size < min_size:                        # missing, or too small
+    tensor = _SymmetricMemory.empty_strided_p2p(             # allocate 1-D uint8 symmetric memory
+        (max(size, min_size),), [1], torch.uint8, device, group_name)
+    _group_name_to_workspace_tensor[group_name] = tensor
+return _SymmetricMemory.rendezvous(tensor)                   # rendezvous, return the handle
+```
+
+It is a block of raw bytes, and `get_buffer` carves out whatever shape is needed at the time of use. In the debugmodel example it starts at 4 MiB (holding the all-gather input shard), grows to 8 MiB the first time a reduce-scatter runs, and is reused from then on.
+
+### Barrier: nobody proceeds until everyone has arrived
+
+Next question: how do I know the other GPU has finished writing its data into its buffer? That is what a **barrier** is for.
+
+A signal pad is essentially a small integer array on each GPU. A barrier does two things: it "raises a hand" on every other GPU's signal pad, then waits until its own signal pad has collected everyone's raised hands. Here is a sketch of [`barrier_kernel`](https://github.com/pytorch/pytorch/blob/a183c26ba18a214a0bf1d340ebda15a423be7a67/torch/csrc/distributed/c10d/symm_mem/CUDASymmetricMemory-inl.cuh#L138):
+
+```python
+def barrier(self, channel):                  # sketch; the real kernel uses one GPU thread per peer, in parallel
+    for peer in every_other_gpu:
+        cas(signal_pad[peer][R * channel + my_rank], 0, 1)     # raise a hand: flip my slot from 0 to 1
+        cas(signal_pad[my_rank][R * channel + peer], 1, 0)     # wait for the peer's hand, then reset the slot to 0
+```
+
+`cas` here is an atomic operation that retries until it succeeds. Every slot goes 0 → 1 → 0, so after the barrier the signal pad is all zeros again and can be reused right away.
+
+Two key points:
+
+- **Nobody proceeds until everyone has arrived.** There is no "whoever arrives first goes first".
+- **A barrier is enqueued on the current stream.** So "I raised my hand" means "every task on this stream before the barrier has finished". A barrier is one synchronization across all GPUs, so as long as the copy is placed before the barrier, after the synchronization every GPU can read the data I copied into my buffer.
+
+In essence, a barrier inserts a kernel into the current stream. Each process runs one barrier on its own current stream, and the effect is that these streams across GPUs synchronize at that point. The streams belong to different processes and are not shared; they wait for each other through the signal pads.
+
+On the other hand, **GEMMs and copies on other streams of the same GPU do not wait for it**. There is one exception between barriers themselves, covered in the next section.^[This describes the general implementation. When the hardware supports multicast, `barrier()` switches to a different kernel, which this post does not cover.]
+
+::: {.callout-note collapse="true"}
+## Why not use `wait_stream` from earlier?
+
+Because it orders two streams within the same process, while here we need to wait for other processes. A barrier communicates across processes through the signal pads, and the waiting happens on the GPU without involving the CPU.
+:::
+
+### Channel: different rows of the signal pad
+
+A channel is a row index into the signal pad: each row has $R$ slots, and the index is `R * channel + src`. One barrier uses only one row.
+
+The problem it solves: barriers with different purposes must not mix their signals. For example, if two streams each issue a barrier and they share a row, a hand raised by the barrier on stream A could be picked up by the barrier on stream B. So **channels isolate signals used for different purposes**.
+
+Channel numbers are chosen by whoever writes the code. There is also an implicit requirement: **every GPU must call barriers in the same order**. A barrier has no name, and the signal pad only records "hand raised or not", not which call this is. So on a given channel, every GPU's 1st call pairs with the others' 1st call, the 2nd with the 2nd, and so on. If one GPU skips a call, all of its later calls are off by one relative to everyone else, and the barriers release at the wrong times. Under SPMD everyone runs the same code, so this holds naturally.
+
+**This version adds one more layer of protection.** Barriers on the same GPU and the same process group run one after another in issue order, even when they are issued on different streams ([`GroupStreamGuard`](https://github.com/pytorch/pytorch/blob/a183c26ba18a214a0bf1d340ebda15a423be7a67/torch/csrc/distributed/c10d/symm_mem/GroupStreamGuard.hpp)). It only makes barriers queue behind each other; GEMMs and copies are unaffected. A [source comment](https://github.com/pytorch/pytorch/blob/a183c26ba18a214a0bf1d340ebda15a423be7a67/torch/csrc/distributed/c10d/symm_mem/SymmetricMemory.hpp#L53) states explicitly that using different channels does not let them run concurrently across streams. In other words, channels separate signals, not execution time. This matters later in the reduce-scatter section.
+
+## Deriving the design from the goal
+
+Part 1 concluded that for Column, we want each GPU to **compute on the tokens it already has while fetching tokens from the other GPUs**. Starting from that goal, let's see what we need, step by step.
+
+**First, we need two streams.** Tasks on one stream can only run one after another, so "fetching data" and "running the GEMM" have to be on different streams.
+
+**Second, we need to get data from other GPUs without using compute units.** An NCCL all-gather is a single monolithic kernel: it either does nothing or finishes everything, and it cannot be split up and interleaved with GEMMs. So we need memory that every GPU in the group can read directly, which is symmetric memory. Fetching data then becomes an ordinary `copy_` from `get_buffer(r, ...)` to local memory. The tensor returned by `get_buffer` is tagged with the local device but points at the peer's memory, so PyTorch treats it as a copy within one GPU. When the tensors are contiguous and have the same dtype, it goes through `cudaMemcpyAsync` and is done by the copy engine without using SMs ([official introduction](https://discuss.pytorch.org/t/distributed-w-torchtitan-introducing-async-tensor-parallelism-in-pytorch/209487)). This is a **pull**: the other side only puts the data into its own buffer, and the local GPU reads it.
+
+**Third, we need to know the other side's data is ready.** Otherwise we might read stale data. So there has to be a barrier between "putting the data" and "reading the data".
+
+**Fourth, the buffer gets reused.** The next call overwrites the buffer, so we must make sure everyone has finished reading before writing new data. That takes another barrier.
+
+Put these together and you have the whole skeleton of the all-gather side.
+
+## Reading the operator: `fused_all_gather_matmul`
+
+### How it is registered
+
+`torch.ops.symm_mem.fused_all_gather_matmul` does not live in torchtitan but in PyTorch's [`_symmetric_memory/__init__.py`](https://github.com/pytorch/pytorch/blob/a183c26ba18a214a0bf1d340ebda15a423be7a67/torch/distributed/_symmetric_memory/__init__.py#L531). It is registered through `torch.library`:
+
+```python
+lib = torch.library.Library("symm_mem", "DEF")          # create the namespace
+lib.define(                                             # define the signature
+    "fused_all_gather_matmul(Tensor A, Tensor[] Bs, int gather_dim, str group_name, "
+    "*, bool return_A = True) -> (Tensor?, Tensor[])",
+    tags=[torch._C.Tag.needs_fixed_stride_order])
+
+@torch.library.impl(lib, "fused_all_gather_matmul", "Meta")   # shapes only, used by torch.compile
+def _fused_all_gather_matmul_fallback(...): ...
+
+@torch.library.impl(lib, "fused_all_gather_matmul", "CUDA")   # used when inputs are on CUDA
+def _fused_all_gather_matmul(...): ...
+```
+
+`"CUDA"` here is a dispatch key, meaning "use this implementation when the input tensors are on CUDA"; the function body itself is plain Python. **This "new operator" does not add a new GEMM kernel.** The GEMMs use the existing `aten.mm.out` and the copies use `copy_`. What it does is **rearrange these existing operations**.
+
+When called, the CUDA implementation picks one of three paths: the native path (must be enabled manually, and only applies to specific sizes), the multimem path (requires not returning the gathered input, which torchtitan does not use), and the default path. We take the default path.
+
+### Preparing the output
+
+The default path allocates the outputs first and then slices them into views ([`_fused_all_gather_matmul_impl`](https://github.com/pytorch/pytorch/blob/a183c26ba18a214a0bf1d340ebda15a423be7a67/torch/distributed/_symmetric_memory/__init__.py#L643), simplified):
+
+```python
+# A_shard_flat: [T/R, D_in], this GPU's token shard; B: [D_in, D_out/R], this GPU's slice of the weight
+A_flat = A_shard_flat.new_empty(T, D_in)               # will become x_full: [T, D_in]
+outputs = [A_flat.new_empty(T, D_out / R)]             # will become y: [T, D_out/R]
+output_shards = [outputs[0].chunk(R)]                  # R views of [T/R, D_out/R], sharing memory with outputs
+
+def default_consumer(shard, rank):                     # what to do once data from `rank` arrives
+    torch.ops.aten.mm.out(shard, B, out=output_shards[0][rank])
+```
+
+`aten.mm.out` is an overload of `mm` that writes the result directly into a given tensor instead of allocating new memory. And `chunk` only produces views, so writing into `output_shards[0][r]` means writing into the $r$-th segment of the final result. Each block lands in its final position as soon as it is computed, and no `cat` is needed anywhere.
+
+### The pipeline
+
+The core is [`_pipelined_multi_all_gather_and_consume`](https://github.com/pytorch/pytorch/blob/a183c26ba18a214a0bf1d340ebda15a423be7a67/torch/distributed/_symmetric_memory/__init__.py#L162). With the checks removed, the main body is just this:
+
+```python
+symm_mem = get_symm_mem_workspace(group_name, min_size=...)
+symm_mem.barrier(channel=0)                            # (1) everyone has finished reading the previous data
+backend_stream.wait_stream(current_stream)
+
+copy_shard(dst=local_p2p_bufs, src=shard)              # (2) put my own shard into the buffer (mv)
+symm_mem.barrier(channel=1)                            # (3) everyone's data is in place
+backend_stream.wait_stream(current_stream)
+
+shard_consumer(shard, rank)                            # (4) compute the local block right away
+
+for step in range(1, group_size):                      # (5) handle the other GPUs' data one by one
+    stream = current_stream if step % 2 == 0 else backend_stream
+    remote_rank = (step + rank) % group_size
+    with stream:
+        copy_shard(dst=shards[remote_rank], src=get_p2p_bufs(remote_rank))   # pull (cp)
+        shard_consumer(shards[remote_rank], remote_rank)                     # compute as soon as it arrives
+
+if ag_out_needed:                                      # (6) also fill my own shard into x_full
+    stream = current_stream if group_size % 2 == 0 else backend_stream
+    with stream:
+        copy_shard(dst=shards[rank], src=shard)
+
+current_stream.wait_stream(backend_stream)             # (7) join the two streams
+symm_mem.barrier(channel=0)                            # (8) everyone has finished reading
+```
+
+With $R = 4$, rank0's timeline is shown in @fig-ag.
+
+::: {#fig-ag}
+{{< include _fig-ag.en.qmd >}}
+
+The all-gather pipeline on rank0 with $R = 4$ (a sketch; lengths are not to scale). Every pull falls within a GEMM on the other stream. Until the barrier releases, neither stream can read other GPUs' data. The figure assumes one block's GEMM fills all SMs, so GEMMs run one after another and a pull may be followed by a wait. That wait comes from hardware resources, not from the code: when SMs are free, GEMMs on the two streams can overlap.
+:::
+
+Here are a few things in this code worth a closer look.
+
+**Why does (4) wait for the barrier in (3)?** The local GEMM does not need anyone else's data, so it looks like it could start while the upload is still going on. Two separate things are at play here:
+
+- **The barrier itself is for correctness**: everyone must put their data in place before anyone reads.
+- **Putting mv and the barrier before the first GEMM is because scheduling order cannot be controlled.** Ideally they would overlap with the first GEMM. But the GPU does not guarantee which of two streams runs first. Once a large GEMM fills all the SMs, the small barrier kernel may have to queue behind it, delaying this GPU's "raised hand" by an entire GEMM, and every other GPU has to wait for it.
+
+  The source comments draw out these cases and conclude, roughly: "we haven't found a way to ensure mv and b are either overlapped with or scheduled before the first compute, so to prevent the worse cases, we are giving up that overlap for now." It trades a bit of overlap for stable, predictable execution.
+
+**Alternating between two streams has a side benefit.** Each block's GEMM is smaller than the full GEMM and may not fill all the SMs. GEMMs on the two streams can run concurrently for a while and put the idle SMs to use. The comments call this reducing quantization inefficiency.
+
+**Why read in `(step + rank) % R` order?** That way, at any given step every GPU reads from a different peer: rank0 reads rank1, rank1 reads rank2, and so on. Nobody ends up reading from the same GPU at the same time, which would bottleneck the bandwidth on that one GPU.
+
+**Why does (6) pick its stream by parity?** This copy is not urgent, so it deliberately uses the stream that the last step **did not** use, letting the copy overlap with the last GEMM.
+
+**What does each of the three barriers guarantee?**
+
+| barrier | Guaranteed on release |
+|---|---|
+| (1) at the start | Everyone who used this buffer last time has finished reading; it is safe to write |
+| (3) after the upload | This time, everyone's data is in place; it is safe to read |
+| (8) at the end | This time, everyone has finished reading; the next call can write |
+
+::: {.callout-note collapse="true"}
+## A small open question
+All three barriers are on the current stream and run strictly in order, so their signals cannot get mixed up; one channel should be enough here. My guess is that using channel 1 for the middle one is just a conservative choice. If you know the actual reason, I'd love to hear it in the comments.
+:::
+
+## The other direction: `fused_matmul_reduce_scatter`
+
+As Part 1 mentioned, both Row's forward and Column's dgrad use this operator. The goal: each GPU ends up with the final result for the tokens it is responsible for, and that result is the sum of partial sums from all $R$ GPUs.
+
+Take Row's forward as an example. What rank0 needs is:
+
+$$
+y[\text{rank0's tokens}] = \underbrace{h_0[\text{rank0's tokens}]\, W_0^\top}_{\text{computed by rank0}} + \underbrace{h_1[\text{rank0's tokens}]\, W_1^\top}_{\text{computed by rank1, pulled by rank0}}.
+$$
+
+So every GPU has to **produce partial sums for the other GPUs**. This operator implements that as "all-to-all plus a local sum".
+
+### The pipeline
+
+The core is [`_pipelined_produce_and_all2all`](https://github.com/pytorch/pytorch/blob/a183c26ba18a214a0bf1d340ebda15a423be7a67/torch/distributed/_symmetric_memory/__init__.py#L341), whose main body is:
+
+```python
+out_chunks = output.chunk(group_size)                  # segment r holds "the partial sum rank r computed for me"
+symm_mem = get_symm_mem_workspace(group_name, min_size=partial_sum_bytes * 2)
+
+for step in range(1, group_size):
+    remote_rank = (rank - step) % group_size           # whom to pull from in this step
+    if step % 2 == 0:
+        stream, p2p_buf, remote_p2p_buf = current_stream, my_buf1, peer_buf1
+    else:
+        stream, p2p_buf, remote_p2p_buf = backend_stream, my_buf0, peer_buf0
+    with stream:
+        if step == 2:
+            torch.cuda._sleep(100)
+        chunk_producer((rank + step) % group_size, p2p_buf)   # produce the partial sum for rank+step
+        symm_mem.barrier(channel=step % 2)                    # everyone has written
+        out_chunks[remote_rank].copy_(remote_p2p_buf)         # pull the block the peer computed for me
+        symm_mem.barrier(channel=step % 2)                    # everyone has finished reading
+
+chunk_producer(rank, out_chunks[rank])                 # compute my own block last, straight into the output
+current_stream.wait_stream(backend_stream)
+symm_mem.barrier(channel=0)
+```
+
+With $R = 4$, rank0's timeline is shown in @fig-rs.
+
+::: {#fig-rs}
+{{< include _fig-rs.en.qmd >}}
+
+The reduce-scatter pipeline on rank0 with $R = 4$ (a sketch derived from the code, not a measured trace). Odd steps use buf0 on the backend stream, and even steps use buf1 on the current stream. There is a gap after the GEMM on the current stream: its barrier has to wait until the previous barrier on the backend stream finishes. The barriers at the very start and end are not drawn.
+:::
+
+**Why compute the blocks other GPUs need first?** So that they can start pulling as early as possible. My own block goes last, where it overlaps with the waiting and pulling.
+
+**How do senders and receivers line up?** At step $s$, rank $r$ produces for $(r+s) \bmod R$ and pulls from $(r-s) \bmod R$. These two mappings are inverses of each other, so the block rank0 pulls is exactly the one the peer computed for rank0 in that step:
+
+| step | rank0 produces for | rank0 pulls from | The peer produces for |
+|---|---|---|---|
+| 1 | rank1 | rank3 | $(3+1) \bmod 4 = 0$ |
+| 2 | rank2 | rank2 | $(2+2) \bmod 4 = 0$ |
+| 3 | rank3 | rank1 | $(1+3) \bmod 4 = 0$ |
+
+Each step is a one-to-one matching: every GPU sends exactly one block and receives exactly one, and after $R-1$ steps it has everything.
+
+**Why two buffers?** That is where the `* 2` in the code comes from. This differs from all-gather: all-gather puts data in place once and everyone reads the same copy, whereas reduce-scatter **produces new data at every step**, and adjacent steps run on different streams and may overlap. With a single buffer, the next step could overwrite data that others have not read yet.
+
+With two buffers, adjacent steps write to different buffers. And writing the same buffer again (for example, at step 1 and step 3) is always safe: both writes are on the same stream, and the second barrier at the end of step 1 has already guaranteed that everyone finished reading.
+
+**Stream, buffer, and channel are tied together:**
+
+| Step parity | stream | buffer | channel |
+|---|---|---|---|
+| Odd | backend | buf0 | 1 |
+| Even | current | buf1 | 0 |
+
+The Python code is designed as two independent pipelines, so the two streams use different channels and their signals do not interfere. In the idealized timeline drawn in the Python source comments, barriers and copies on the two streams interleave.
+
+But in this version's CUDA backend, `GroupStreamGuard` makes barriers on one GPU run in issue order: the first barrier of step 2 has to wait until the second barrier of step 1 finishes. So the barriers and copies actually line up in a single sequence (@fig-rs). GEMMs are unaffected: they still overlap with the copies on the other stream, which is exactly what this pipeline is for.^[That barriers run serially is stated in the source comments. The timeline in @fig-rs is one possible execution order that I drew from this logic.]
+
+**What is `torch.cuda._sleep(100)` for?** When I first saw this line I had no idea what it was doing. It turns out to be directly related to the point made earlier: the execution order of multiple streams is not deterministic. On each GPU, current and backend each have a GEMM ready to run, and which one the GPU schedules first is not determined. The barrier of step 1 waits for the backend GEMM on every GPU. If rank0 runs backend first while rank1 runs current first, rank1 raises its hand an entire GEMM late, and everyone has to wait for it.
+
+CUDA has no API to control the scheduling order of two independent streams, so the authors used a workaround: insert a very short sleep kernel on current, so that the backend GEMM very likely gets scheduled first. Once the first ordering is consistent across all GPUs, it is hard for later ones to drift apart. This is an empirical trick, not a strict guarantee.
+
+### The local sum
+
+Once everything has arrived, the $R$ segments of `output` hold the $R$ partial sums, and a final call to [`reduce_partials`](https://github.com/pytorch/pytorch/blob/a183c26ba18a214a0bf1d340ebda15a423be7a67/torch/distributed/_symmetric_memory/__init__.py#L459) adds them up.
+
+## Two ways to do reduce-scatter
+
+At this point I had a question: why write reduce-scatter as all-to-all plus a local sum? So I looked into other ways to implement reduce-scatter, and found that the ring algorithm commonly used by NCCL adds as it passes data along.
+
+| | Ring | All-to-all + local sum |
+|---|---|---|
+| How it works | Partial sums travel around the ring, each hop adds its own share, and one full lap gives the final result | Each GPU hands the partial sum that belongs to rank $j$ over to rank $j$, and everything is added once locally after it all arrives |
+| Data sent and received per GPU | $(R-1)/R$ each | **The same** |
+| Dependencies between transfers | The next hop waits for the previous one to finish adding | Every block is independent |
+| Can it be pipelined with the GEMMs producing the partial sums? | Hard: every hop depends on the previous hop's result | Yes: as soon as a block is computed, the peer can pull it |
+| Extra memory | Just the output size | Room for $R$ partial sums, $R$ times the output |
+| Rounding | With bf16, every hop may round | fp32 accumulation, rounded only once at the end |
+
+So the fundamental reason for choosing all-to-all is this: **it makes every block's transfer independent, which is what allows it to interleave with the GEMMs.** It also explains why Part 1 said the result is "not bitwise identical to the synchronous version": both the summation order and where rounding happens are different.
+
+Note that this advantage comes from **overlapping with compute**, not from the communication itself being faster. Without a GEMM to overlap with, comparing the two reduce-scatters on their own, the extra memory, reduce kernel, and barriers of this approach are pure overhead.
+
+## A single-GPU simulation
+
+All I have is one RTX 4060 laptop GPU on Windows, with no NCCL, so the real symmetric memory operators cannot run. Instead I wrote a small script that simulates only one mechanism: "two streams let copies and GEMMs overlap".
+
+- The "shards on other GPUs" live in pinned host memory, so a "pull" is an H2D copy (host memory to GPU memory), which is also done by the copy engine.
+- Four cases are compared: GEMM only, copy only, synchronous (copy everything, then compute), and Async (following the default path's schedule: split into blocks, alternate between two streams).
+
+```python
+def async_(self):
+    current = torch.cuda.current_stream()
+    self.backend.wait_stream(current)
+    torch.mm(self.local, self.w_t, out=self.out_slices[0])
+    for step in range(1, self.world_size):
+        stream = current if step % 2 == 0 else self.backend
+        with torch.cuda.stream(stream):
+            self.x_slices[step].copy_(self.remote[step - 1], non_blocking=True)
+            torch.mm(self.x_slices[step], self.w_t, out=self.out_slices[step])
+    current.wait_stream(self.backend)
+```
+
+bf16, median of 7 interleaved rounds (the laptop GPU's clock fluctuates, so single measurements are unreliable), in ms:
+
+| Shape | $R$ | GEMM only | Copy only | Sync | Async | Speedup |
+|---|---|---|---|---|---|---|
+| `[8192, 4096] @ [4096, 4096]` | 2 | 8.61 | 2.78 | 11.70 | 8.80 | 1.33x |
+| `[8192, 4096] @ [4096, 4096]` | 4 | 8.61 | 4.04 | 12.88 | 8.73 | 1.48x |
+| `[16384, 256] @ [256, 768]` | 2 | 0.22 | 0.34 | 0.63 | 0.50 | 1.25x |
+| `[16384, 256] @ [256, 768]` | 4 | 0.22 | 0.51 | 0.78 | 0.62 | 1.25x |
+
+**When compute dominates, communication is almost completely hidden.** In the second row, the synchronous version is roughly compute plus copy, while the Async version is only 0.1 ms slower than the GEMM alone.
+
+**When copying dominates, the gain is limited.** In the third and fourth rows, only the compute can be hidden, and the last block cannot start computing until its copy finishes, so that block's compute cannot be hidden.
+
+The profiler trace also shows the overlap actually happening (the second row's case, in μs):
+
+```
+stream 7 : [GEMM local 0-2228] [copy 2247-3578] [GEMM block 2 4127-6427]  [copy local 8420-8529]
+stream 17: [copy 1-1307] [GEMM block 1 2024-4333] [copy 4387-5693] [GEMM block 3 6310-8632]
+```
+
+Every copy falls within a GEMM on the other stream. Block 1's GEMM (starting at 2024) also overlaps with the local block's GEMM (ending at 2228) for a while; that is the compute-compute overlap mentioned earlier. Each block's GEMM takes 2.2 to 2.3 ms, slightly more than a quarter of the full GEMM (2.15 ms), which is the small efficiency cost of splitting into blocks.
+
+Also, in this experiment the Async and synchronous outputs are exactly identical (max difference 0). At least on this machine and these shapes, splitting the GEMM by rows introduced no numerical difference.
+
+This simulation only validates the stream overlap mechanism. It does **not** cover:
+
+- Real NVLink. The copies here go over PCIe at about 11 GB/s, much slower than NVLink, so real setups are closer to "compute dominates".
+- Cross-GPU barriers, and the effect of "waiting for the slowest GPU".
+- The double buffering and all-to-all on the reduce-scatter side.
+
+## Summary
+
+- Computing while receiving takes a few pieces: **two streams** let copies and compute run at the same time, **symmetric memory** lets each GPU read others' data directly, **barriers** order the reads and writes, and **channels** keep barrier signals for different purposes apart.
+- The fused operators **do not add a new GEMM kernel**; they rearrange `aten.mm.out` and `copy_`.
+- All-gather side: put the data in place, synchronize once, then alternate between the local block and remote blocks.
+- Reduce-scatter side: written as all-to-all plus a local sum so that each block's transfer is independent; because every step produces new data, it needs double buffering.
+- Many things in the code that look odd, such as giving up some overlap or inserting a sleep, are because **the scheduling order of two streams cannot be controlled**.
+
+### Open questions 
+
+- I still do not understand why `GroupStreamGuard` serializes these signal operations. The source only says what it does, not why, and I could not find the PR that introduced it.
+- The reason the middle all-gather barrier uses channel 1 is my guess, not something the source comments state.
+
+## References
+
+The operator implementations in this post all come from the PyTorch source. For background on the idea, see @wang2023overlap; for the framework, see @liang2025torchtitan.
+
+::: {#refs}
+:::

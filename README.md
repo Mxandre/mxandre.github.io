@@ -22,6 +22,7 @@
 
 | 时间 | 文章 |
 |---|---|
+| 2026-11 | [Async TP 拆解（2）：融合算子里到底发生了什么](https://mxandre.github.io/posts/async-tp-2/) |
 | 2026-11 | [Async TP 拆解（1）：让通信藏到矩阵乘法后面](https://mxandre.github.io/posts/async-tp/) |
 | 2026-10 | [让 Attention 更快（1）：Linear Attention 与 FlashAttention](https://mxandre.github.io/posts/attention-01/) |
 
@@ -43,6 +44,7 @@ Posts are mainly written in Chinese; some have English versions. If you spot a m
 
 | Date | Post |
 |---|---|
+| 2026-11 | [Inside Async TP (2): What Actually Happens Inside the Fused Operators](https://mxandre.github.io/posts/async-tp-2/en.html) |
 | 2026-11 | [Inside Async TP (1): Hiding Communication Behind Matrix Multiplication](https://mxandre.github.io/posts/async-tp/en.html) |
 | 2026-10 | [Making Attention Faster (1): Linear Attention and FlashAttention](https://mxandre.github.io/posts/attention-01/en.html) |
 
