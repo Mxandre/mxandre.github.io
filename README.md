@@ -22,6 +22,8 @@
 
 | 时间 | 文章 |
 |---|---|
+| 2026-11 | [让 Attention 更快（3）：门控和 Delta Rule 怎样并行训练](https://mxandre.github.io/posts/attention-03/) |
+| 2026-11 | [让 Attention 更快（2）：Linear Attention 如何管理记忆](https://mxandre.github.io/posts/attention-02/) |
 | 2026-11 | [Async TP 拆解（2）：融合算子里到底发生了什么](https://mxandre.github.io/posts/async-tp-2/) |
 | 2026-11 | [Async TP 拆解（1）：让通信藏到矩阵乘法后面](https://mxandre.github.io/posts/async-tp/) |
 | 2026-10 | [让 Attention 更快（1）：Linear Attention 与 FlashAttention](https://mxandre.github.io/posts/attention-01/) |
@@ -44,6 +46,8 @@ Posts are mainly written in Chinese; some have English versions. If you spot a m
 
 | Date | Post |
 |---|---|
+| 2026-11 | [Making Attention Faster (3): Training Gates and the Delta Rule in Parallel](https://mxandre.github.io/posts/attention-03/en.html) |
+| 2026-11 | [Making Attention Faster (2): How Linear Attention Manages Its Memory](https://mxandre.github.io/posts/attention-02/en.html) |
 | 2026-11 | [Inside Async TP (2): What Actually Happens Inside the Fused Operators](https://mxandre.github.io/posts/async-tp-2/en.html) |
 | 2026-11 | [Inside Async TP (1): Hiding Communication Behind Matrix Multiplication](https://mxandre.github.io/posts/async-tp/en.html) |
 | 2026-10 | [Making Attention Faster (1): Linear Attention and FlashAttention](https://mxandre.github.io/posts/attention-01/en.html) |
@@ -70,14 +74,14 @@ Posts are mainly written in Chinese; some have English versions. If you spot a m
 ```
 _quarto.yml          全站配置（标题、导航、主题、公式渲染）
 _quarto-dev.yml      本地预览配置（显示草稿）
-index.qmd            首页（自动列出 posts/ 下的文章）
+index.qmd            首页（中文栏列出 posts/*/index.qmd，英文栏列出 posts/*/en.qmd）
 about.qmd            "关于"页
-styles.css           自定义样式（中文字体、行距）
+styles.css           自定义样式（中文字体、行距、宽公式和表格的横向滚动）
 posts/
   _metadata.yml      所有文章共用的设置（作者、日期格式、giscus 评论区）
   <文章名>/
     index.qmd        正文
-    en.qmd           英文版（可选；首页只列出 index.qmd）
+    en.qmd           英文版（可选；有的话会出现在首页英文栏）
     references.bib   这篇文章的参考文献
     _fig-*.qmd       这篇文章的图（内嵌 SVG，跟随亮暗主题）
     *.png            这篇文章的图片
@@ -103,7 +107,7 @@ posts/
 
 3. 写完以后删掉 `draft: true`，文章才会出现在正式网站上。
 
-`posts/linear-attention-history/` 是一篇示例草稿，演示了下面这些写法，可以直接在里面改写。
+下面这些写法可以参照已发布的文章，比如 `posts/attention-02/`：带编号的公式、引用、页边注、可折叠的推导和代码块都用到了。
 
 ### 常用写法
 
