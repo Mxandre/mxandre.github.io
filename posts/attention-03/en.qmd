@@ -1,0 +1,595 @@
+---
+title: "Making Attention Faster (3): Training Gates and the Delta Rule in Parallel"
+subtitle: "Chunkwise computation, GLA's secondary chunking, and DeltaNet's WY representation and UT transform"
+description: "The forget gates and the delta rule from Part 2 make the state update more and more complex. This post explains how they can still be trained in parallel with matrix multiplications: the basic idea of chunkwise computation, how GLA handles per-dimension decay, how DeltaNet turns a dense transition matrix back into matmuls, and what these algorithms cost on hardware."
+date: "2026-11-25"
+categories: [attention, linear-attention, delta-rule]
+bibliography: references.bib
+lang: en
+toc-title: "Contents"
+comments:
+  giscus:
+    repo: Mxandre/mxandre.github.io
+    language: en
+---
+
+::: {.callout-note}
+中文版：[阅读中文版](index.qmd)
+
+This is Part 3 of the attention series. [Part 1](../attention-01/en.qmd) introduced FlashAttention and linear attention, and [Part 2](../attention-02/en.qmd) showed how forget gates and the delta rule reshape linear attention's write rule. This post answers the question Part 2 left open: once the write rule becomes more complex, how can training still run in parallel and fast?
+
+If you find anything wrong or inaccurate, please point it out in the comments at the end.
+:::
+
+::: {.callout-tip}
+## How to read this post
+- The notation follows Part 2: keys, queries and values are column vectors, the state $S$ is a $d_k \times d_v$ matrix, and it is read with $q^\top S$. Stacking the $C$ tokens of a chunk as rows gives $Q, K \in \mathbb{R}^{C \times d_k}$ and $V \in \mathbb{R}^{C \times d_v}$.
+- $M$ is the $C \times C$ causal mask (lower triangular, including the diagonal), and $\odot$ is elementwise multiplication.
+- The examples use small 1- or 2-dimensional numbers that you can check by hand. Derivations are in collapsible boxes and can be skipped on a first read.
+:::
+
+## Why care about *how* we compute
+
+Part 2 unified the models as $S_t = A_t S_{t-1} + (\text{write term})$. Running this recurrence token by token, each step does one $d_k \times d_v$ update, so the total cost is $O(L d^2)$, linear in the sequence length. That looks ideal, but on a GPU it is slow:
+
+- **Everything waits in line**: step $t$ has to wait for step $t-1$, so $L$ tokens take $L$ steps.
+- **No tensor cores**: each step is a small vector-matrix operation, not a large matrix multiplication. The GLA paper notes that on an A100, half-precision matmuls run roughly 16 times faster on tensor cores than on ordinary CUDA cores [@yang2024gated].
+
+At the other extreme is Part 1's parallel form $O = (QK^\top \odot M) V$: a single matmul, but the cost is back to $O(L^2 d)$. We need something in between.
+
+## Chunkwise computation: a compromise between recurrence and parallelism
+
+### Without decay
+
+Split the sequence into chunks of length $C$, and let $S_{[n]}$ be the state at the start of chunk $n$, i.e. the sum of everything written by earlier chunks. The output of the $r$-th token in a chunk splits into two parts:
+
+$$
+o_r = \underbrace{S_{[n]}^\top q_r}_{\text{read all earlier chunks}} + \underbrace{\sum_{i \le r} (q_r^\top k_i)\, v_i}_{\text{read earlier tokens in this chunk}} .
+$$
+
+In matrix form, the output of a whole chunk and the initial state of the next chunk are:
+
+$$
+O_{[n]} = Q\, S_{[n]} + (Q K^\top \odot M)\, V, \qquad
+S_{[n+1]} = S_{[n]} + K^\top V .
+$$ {#eq-chunk-la}
+
+Both are matmuls. The within-chunk part is exactly Part 1's parallel form, only shrunk from $L \times L$ to $C \times C$; between chunks, only a fixed-size state $S$ is passed along (@fig-chunks).
+
+::: {#fig-chunks}
+{{< include _fig-chunks.en.qmd >}}
+
+Chunkwise computation splits the attention matrix into three parts. The orange diagonal blocks are computed directly with a masked matmul inside each chunk. The gray part is never formed explicitly: its contribution is already summarized in the state $S$ and read out at once with $Q S_{[n]}$.
+:::
+
+The smallest example: 4 tokens, with scalar queries, keys and values ($d_k = d_v = 1$). All $q_t = k_t = 1$, the four values are $v_1 = 1$, $v_2 = 2$, $v_3 = 3$, $v_4 = 4$, and the chunk length is $C = 2$. With the recurrence, the state is just the running sum of the values, so the outputs $o_1, \dots, o_4$ are the prefix sums $1, 3, 6, 10$. Chunkwise:
+
+- **Chunk 1** ($v_1, v_2$): $S_{[1]} = 0$, and the within-chunk output is $\begin{bmatrix} 1 & 0 \\ 1 & 1 \end{bmatrix} \begin{bmatrix} v_1 \\ v_2 \end{bmatrix} = \begin{bmatrix} 1 \\ 3 \end{bmatrix}$, i.e. $o_1 = 1$, $o_2 = 3$. After the chunk, $S_{[2]} = 0 + v_1 + v_2 = 3$.
+- **Chunk 2** ($v_3, v_4$): each token first reads the 3 left by the previous chunk, then adds the within-chunk part: $o_3 = 3 + v_3 = 6$, $o_4 = 3 + v_3 + v_4 = 10$.
+
+The result matches the recurrence exactly.
+
+### How long should a chunk be
+
+The chunk length $C$ is a knob: $C = 1$ is the token-by-token recurrence, and $C = L$ is fully parallel. The compute has two parts:
+
+- **Within chunks**: each chunk computes $QK^\top$ and multiplies by $V$, about $2C^2 d$; over $L/C$ chunks that is $2LCd$, growing linearly with $C$.
+- **Between chunks**: each chunk computes $Q S$ and $K^\top V$, about $2Cd^2$; in total $2Ld^2$, independent of $C$.
+
+The two parts are equal when $C = d$. For $L = 2048$ and $d = 128$:
+
+| Chunk length $C$ | Sequential steps $L/C$ | Within | Between | Total |
+|---|---|---|---|---|
+| 1 (recurrence) | 2048 | 0.5M | 67.1M | 67.6M |
+| 16 | 128 | 8.4M | 67.1M | 75.5M |
+| 64 | 32 | 33.6M | 67.1M | 100.7M |
+| 128 ($= d$) | 16 | 67.1M | 67.1M | 134.2M |
+| 256 | 8 | 134.2M | 67.1M | 201.3M |
+| 2048 (fully parallel) | 1 | 1073.7M | 0 | 1073.7M |
+
+: How chunk length affects compute ($L = 2048$, $d = 128$, one head) {#tbl-chunk-size}
+
+$C = 1$ has the least compute but is the slowest: 2048 steps in a row, each a small operation that can't use tensor cores. A very large $C$ wastes a lot of compute on the masked half. In practice $C$ is usually 64 or 128 [@yang2024parallelizing]: compute has only just started to rise, the matmuls are already large enough, and there are few sequential steps.
+
+### Data movement matters too: FlashLinearAttention
+
+As with FlashAttention [@dao2022flashattention] in Part 1, computing less is not enough; we also need to move less data. The GLA paper gives an I/O-aware implementation of the chunkwise algorithm, FlashLinearAttention [@yang2024gated; @yang2024fla], in two versions:
+
+- **Without materialization**: one kernel sweeps through the chunks from left to right, keeping $S$ in on-chip SRAM and computing outputs along the way. It saves memory, but there is no parallelism along the sequence, so it can only fill the GPU through the batch, the heads and tiling of $d_v$^[**Tiling $d_v$**: split $V$, the state $S$ and the output $O$ into column blocks, one per thread block. The update of column $j$, $S_{:,j} \leftarrow S_{:,j} + K^\top V_{:,j}$, and its output $O_{:,j} = Q S_{:,j} + (QK^\top \odot M) V_{:,j}$, only use column $j$ of $V$, so the blocks are fully independent over the whole sequence and **need no communication with each other**. The number of thread blocks that can run at once is batch × heads × number of $d_v$ blocks: with batch 1, 4 heads and $d_v = 128$ split into blocks of 32 columns, that is 16 thread blocks, while an H100 has 132 SMs, so many sit idle. This is why the materialized version is needed when the batch is small. The cost is that $QK^\top \odot M$ is shared by all blocks, so every thread block reloads $Q$ and $K$ and recomputes it; the blocks can't be too narrow. The key dimension depends on the model: GLA can also be tiled along $d_k$, since each row of the state evolves on its own and only the output $O = QS$ needs its partial sums over $d_k$ added up at the end; DeltaNet can't be tiled along $d_k$, for reasons given in "The hardware cost" below.].
+- **With materialization**: first compute the initial state $S_{[n]}$ of every chunk sequentially and store them in GPU memory (HBM), then let all chunks compute their outputs at the same time. This adds some reads and writes, but the sequence dimension is parallel too, which suits training with small batches and long sequences.
+
+In the backward pass, both versions recompute the states instead of storing them all, the same idea as FlashAttention's recomputation. The paper reports that, as a standalone layer, it is already faster than FlashAttention-2 on sequences as short as 1K.
+
+## Adding decay: chunking Mamba2 and GLA
+
+### Scalar decay: the decay is a $C \times C$ matrix
+
+Start with a scalar gate like Mamba2's [@dao2024transformers]: $S_t = \alpha_t S_{t-1} + k_t v_t^\top$. Let $\gamma_r = \alpha_1 \alpha_2 \cdots \alpha_r$ be the cumulative decay from the start of the chunk to token $r$ (accumulated only within the chunk). What token $i$ writes has decayed by $\gamma_r / \gamma_i$ by the time token $r$ reads it. Arrange these ratios into a matrix:
+
+$$
+\Gamma_{ri} = \begin{cases} \gamma_r / \gamma_i, & i \le r \\ 0, & i > r \end{cases}
+$$
+
+It replaces the causal mask $M$. For example, with $\alpha = (0.5, 0.8, 0.9)$ in a chunk, $\gamma = (0.5, 0.4, 0.36)$ and
+
+$$
+\Gamma = \begin{bmatrix} 1 & 0 & 0 \\ 0.8 & 1 & 0 \\ 0.72 & 0.9 & 1 \end{bmatrix}.
+$$
+
+The chunkwise formulas become:
+
+$$
+O_{[n]} = (\gamma \odot Q)\, S_{[n]} + (Q K^\top \odot \Gamma)\, V, \qquad
+S_{[n+1]} = \gamma_C\, S_{[n]} + \big((\gamma_C / \gamma) \odot K\big)^\top V ,
+$$ {#eq-chunk-scalar}
+
+where $\gamma \odot Q$ means multiplying row $r$ of $Q$ by $\gamma_r$. Each of the three decays has a meaning:
+
+- $\gamma_r$: decay from the start of the chunk to token $r$. When token $r$ reads the old state $S_{[n]}$, it has decayed this much.
+- $\gamma_C / \gamma_i$: decay from token $i$ to the end of the chunk. What token $i$ writes decays this much before it is passed to the next chunk.
+- $\gamma_C$: the decay over the whole chunk, applied to the old state passed on to the next chunk.
+
+### Computing $\Gamma$ safely
+
+With the decay multiplied into $QK^\top \odot \Gamma$, can we still use tensor cores? A natural idea is to split the decay between $Q$ and $K$: $\Gamma_{ri} = \gamma_r \times (1/\gamma_i)$, so
+
+$$
+Q K^\top \odot \Gamma = \big((\gamma \odot Q)(K / \gamma)^\top\big) \odot M ,
+$$
+
+and the decay rides along with a single matmul. The problem is dividing by $\gamma_i$: $\gamma_i$ is a product of many numbers below 1, so the later a key sits in the chunk, the smaller $\gamma_i$ and the larger $1/\gamma_i$. For example, with $\alpha = 0.1$ at every step:
+
+- after 5 steps, $1/\gamma = 10^5$, already above the largest fp16 value (65504);
+- after 39 steps, $1/\gamma = 10^{39}$, beyond even fp32 and bf16 (whose maximum is about $3.4 \times 10^{38}$).
+
+This causes two problems:
+
+- **Intermediate overflow**: for the valid positions below the mask ($i \le r$), the final ratio $\gamma_r / \gamma_i$ is at most 1, but once it is split, $K / \gamma$ overflows first while $\gamma \odot Q$ underflows to 0 on the other side, so the result is inaccurate.
+- **NaNs at masked positions**: the matmul also computes the upper-right triangle (keys after the query, $i > r$). There $\gamma_r / \gamma_i$ is 1 divided by a tiny number and can become infinite; multiplied by the 0 in the mask, it becomes NaN.
+
+For a scalar gate, the fix is **not to split**: compute the plain $QK^\top$ on tensor cores, build $\Gamma$ separately by computing $\Gamma_{ri} = \exp(\log \gamma_r - \log \gamma_i)$ only in the lower triangle (the exponent is at most 0, so nothing overflows) and filling the upper triangle with 0, then multiply the two elementwise. $\Gamma$ is just a $C \times C$ matrix, so computing it separately is cheap. The three between-chunk decays ($\gamma_r$, $\gamma_C / \gamma_i$, $\gamma_C$) are all at most 1 and can be multiplied in directly.
+
+### Per-dimension decay: $\Gamma$ becomes $C \times C \times d$
+
+GLA's gate is per dimension, $A_t = \mathrm{diag}(\alpha_t)$, so each key dimension has its own cumulative decay $\gamma_{r,k}$. The within-chunk attention scores become:
+
+$$
+P_{ri} = \sum_{k} q_{r,k}\, k_{i,k}\, \frac{\gamma_{r,k}}{\gamma_{i,k}} .
+$$
+
+The decay sits **inside** the dot product's sum: every pair $(r, i)$ and every dimension $k$ has its own factor, so we can't compute $QK^\top$ first and then multiply by a $C \times C$ matrix, as with the scalar gate.
+
+The scalar gate's "don't split" trick no longer works here. The only way to use a matmul is to split the decay between the two sides: multiply each entry of $Q$ by $\gamma_{r,k}$, divide each entry of $K$ by $\gamma_{i,k}$, then compute $(Q \odot B)(K / B)^\top$ (where $B$ stacks the $\gamma_r$ as rows). So the overflow problem from the previous subsection is back, and this time it can't be avoided: with a chunk length of 64 and $\alpha = 0.1$ in some dimension, we would need to represent $10^{64}$.
+
+### Secondary chunking: a reference point keeps every factor at most 1
+
+First, pin down when overflow actually happens. After splitting, the decay between query $r$ and key $i$ becomes a product of two factors. As long as we can find a **reference point** $b$ with the key before it and the query after it ($i \le b \le r$), we can split like this:
+
+$$
+\frac{\gamma_r}{\gamma_i} = \underbrace{\frac{\gamma_r}{\gamma_b}}_{\text{decay from } b \text{ to } r} \times \underbrace{\frac{\gamma_b}{\gamma_i}}_{\text{decay from } i \text{ to } b} .
+$$
+
+Both factors are products of numbers below 1, so **both are at most 1** and nothing overflows. So the question is not whether to split, but whether a group of queries and keys has such a common reference point. There are two cases:
+
+- **All queries come after all keys**: take the boundary between the two groups as the reference point; it works for every pair. Multiply the query side by "decay from the boundary to $r$" and the key side by "decay from $i$ to the boundary", and the half-precision matmul is safe.
+- **Queries and keys are interleaved**: some keys come after some queries (exactly the positions the causal mask hides), so no reference point works for every pair. Forcing the split brings back $1/\gamma$ and the overflow problem. The only option is to compute $P_{ri}$ pair by pair with the formula above, taking decay ratios in log space at full precision.
+
+A whole chunk is clearly in the second case. GLA's solution is to split each chunk once more into smaller sub-chunks, so that most query-key pairs fall into the first case [@yang2024gated]:
+
+- **Across sub-chunks** (the query's sub-chunk comes after the key's): the first case. Use the boundary between the two sub-chunks as the reference point and hand the work to tensor cores as a matmul.
+- **Within a sub-chunk**: the second case, computed pair by pair. This part is not a matmul, but the sub-chunks are small, so the cost is acceptable.
+
+For example, with chunk length 64 and sub-chunk length 16, the lower triangle has $64 \times 65 / 2 = 2080$ query-key pairs, of which only the $4 \times 16 \times 17 / 2 = 544$ pairs in the 4 diagonal sub-chunks need pairwise computation; the other 1536 pairs all use matmuls.
+
+An example: chunk length $C = 4$, split into two sub-chunks of length 2. Keys are 2-dimensional, the decay rate is always $\alpha = (0.5, 0.1)$, and $q = k = (1, 1)$. Then $P_{ri} = 0.5^{r-i} + 0.1^{r-i}$:
+
+$$
+P = \begin{bmatrix}
+2 & & & \\
+0.6 & 2 & & \\
+0.26 & 0.6 & 2 & \\
+0.126 & 0.26 & 0.6 & 2
+\end{bmatrix}.
+$$
+
+The lower-left $2 \times 2$ block (queries 3 and 4, keys 1 and 2) is "across sub-chunks". Take the point right after token 2 as the reference:
+
+- query side: token 3 is multiplied by $(0.5, 0.1)$, token 4 by $(0.25, 0.01)$;
+- key side: token 1 is multiplied by $(0.5, 0.1)$, token 2 by $(1, 1)$.
+
+All factors are at most 1. In matrix form, write the queries of sub-chunk 2 as $Q_{[2]}$, the keys of sub-chunk 1 as $K_{[1]}$, and stack the decay factors on each side as rows of $\Lambda^{q}_{[2]}$ and $\Lambda^{k}_{[1]}$:
+
+$$
+P_{[2][1]}
+= \big(Q_{[2]} \odot \Lambda^{q}_{[2]}\big)\big(K_{[1]} \odot \Lambda^{k}_{[1]}\big)^\top
+= \begin{bmatrix} 0.5 & 0.1 \\ 0.25 & 0.01 \end{bmatrix}
+  \begin{bmatrix} 0.5 & 1 \\ 0.1 & 1 \end{bmatrix}
+= \begin{bmatrix} 0.26 & 0.6 \\ 0.126 & 0.26 \end{bmatrix},
+$$
+
+where $Q_{[2]} = K_{[1]} = \begin{bmatrix} 1 & 1 \\ 1 & 1 \end{bmatrix}$, $\Lambda^{q}_{[2]} = \begin{bmatrix} 0.5 & 0.1 \\ 0.25 & 0.01 \end{bmatrix}$ and $\Lambda^{k}_{[1]} = \begin{bmatrix} 0.5 & 0.1 \\ 1 & 1 \end{bmatrix}$. The result is exactly the lower-left block of $P$; for example $P_{41} = (0.25, 0.01) \cdot (0.5, 0.1) = 0.125 + 0.001 = 0.126$.
+
+Viewed block by block, the whole $P$ is:
+
+$$
+P = \begin{bmatrix} P_{[1][1]} & 0 \\ P_{[2][1]} & P_{[2][2]} \end{bmatrix}
+  = \begin{bmatrix}
+      \text{pairwise} & 0 \\
+      \big(Q_{[2]} \odot \Lambda^{q}_{[2]}\big)\big(K_{[1]} \odot \Lambda^{k}_{[1]}\big)^\top & \text{pairwise}
+    \end{bmatrix}.
+$$
+
+The diagonal blocks are computed pair by pair in log space, the block below the diagonal with one matmul, and the upper-right block is hidden by the causal mask: it is 0 and never computed.
+
+With more sub-chunks, other sub-chunks may sit between the query's sub-chunk and the key's. The reference point is still the start of the query's sub-chunk, and the decay of the sub-chunks in between is multiplied into the key side; both factors are still at most 1.
+
+An example: increase the chunk length to $C = 6$, still with sub-chunks of 2 tokens, so 3 sub-chunks, with the same decay rates and the same $q$ and $k$. Look at the queries of sub-chunk 3 (tokens 5 and 6) and the keys of sub-chunk 1 (tokens 1 and 2), with sub-chunk 2 (tokens 3 and 4) in between. The reference point is right after token 4, the start of sub-chunk 3:
+
+- query side: as before, "decay from the reference point to $r$": token 5 is multiplied by $(0.5, 0.1)$, token 6 by $(0.25, 0.01)$;
+- key side: first decay to the end of sub-chunk 1 (the same $\Lambda^{k}_{[1]}$ as before), then multiply by the decay of the whole of sub-chunk 2, $\gamma_{[2]} = \alpha^2 = (0.25, 0.01)$.
+
+In matrix form:
+
+$$
+P_{[3][1]}
+= \big(Q_{[3]} \odot \Lambda^{q}_{[3]}\big)\big(K_{[1]} \odot \Lambda^{k}_{[1]} \odot \gamma_{[2]}\big)^\top
+= \begin{bmatrix} 0.5 & 0.1 \\ 0.25 & 0.01 \end{bmatrix}
+  \begin{bmatrix} 0.125 & 0.25 \\ 0.001 & 0.01 \end{bmatrix}
+= \begin{bmatrix} 0.0626 & 0.126 \\ 0.03126 & 0.0626 \end{bmatrix},
+$$
+
+where $\Lambda^{k}_{[1]} \odot \gamma_{[2]} = \begin{bmatrix} 0.5 & 0.1 \\ 1 & 1 \end{bmatrix} \odot \begin{bmatrix} 0.25 & 0.01 \end{bmatrix} = \begin{bmatrix} 0.125 & 0.001 \\ 0.25 & 0.01 \end{bmatrix}$ ($\gamma_{[2]}$ multiplies every row). To check: query 5 and key 1 are 4 steps apart, so $P_{51} = 0.5^4 + 0.1^4 = 0.0626$, matching the matmul.
+
+With three sub-chunks, the structure of $P$ is:
+
+$$
+P = \begin{bmatrix}
+P_{[1][1]} & 0 & 0 \\
+P_{[2][1]} & P_{[2][2]} & 0 \\
+P_{[3][1]} & P_{[3][2]} & P_{[3][3]}
+\end{bmatrix}.
+$$
+
+The 3 diagonal blocks are computed pair by pair; the 3 blocks below all use matmuls. The adjacent blocks $P_{[2][1]}$ and $P_{[3][2]}$ work like the previous example, and the non-adjacent $P_{[3][1]}$ additionally multiplies the key side by the decay of the sub-chunk in between, $\gamma_{[2]}$.
+
+The between-chunk parts ($\gamma$ and $\gamma_C / \gamma$ in @eq-chunk-scalar) also become per-dimension in GLA; they use the start or the end of the chunk as the reference point and are likewise at most 1^[The GLA paper also derives a closed form for the gradient of the gate: $\nabla_{\log b_t} = q_t \odot \nabla q_t - k_t \odot \nabla k_t$ (where $b_t$ is the cumulative decay), so the gate's gradient can be computed in the backward pass without storing the state at every step. I won't go into it here.].
+
+## Dense transitions: chunking DeltaNet
+
+### The difficulty: the product is no longer diagonal
+
+DeltaNet's transition matrix is $A_t = I - \beta_t k_t k_t^\top$. Unrolling the recurrence within a chunk, the output of token $r$ is:
+
+$$
+o_r = \big(A_r \cdots A_1\, S_{[n]}\big)^\top q_r + \sum_{i \le r} \big(A_r \cdots A_{i+1}\, k_i\big)^\top q_r \cdot \beta_i v_i .
+$$
+
+Where the decay used to be, there is now a product of $d_k \times d_k$ matrices. It is dense and can't be split elementwise onto $q$ and $k$ the way GLA's can. For example, with $k_1 = (1, 0)$, $k_2 = (0.6, 0.8)$ and $\beta = 0.5$:
+
+$$
+A_2 A_1 = \begin{bmatrix} 0.82 & -0.24 \\ -0.24 & 0.68 \end{bmatrix} \begin{bmatrix} 0.5 & 0 \\ 0 & 1 \end{bmatrix} = \begin{bmatrix} 0.41 & -0.24 \\ -0.12 & 0.68 \end{bmatrix}.
+$$
+
+Computing these products head-on means either an $O(d_k^3)$ dense matmul each time, or updating step by step, which is the recurrence again.
+
+### A different view: look only at what each step actually writes
+
+As Part 2 explained, each delta-rule step writes the difference between the new and old values:
+
+$$
+S_t = S_{t-1} + k_t\, d_t^\top, \qquad d_t = \beta_t \big(v_t - S_{t-1}^\top k_t\big) .
+$$
+
+Instead of expanding the bracket, treat $d_t$ as a new unknown. The whole chunk then becomes:
+
+$$
+S_r = S_{[n]} + \sum_{i \le r} k_i\, d_i^\top .
+$$
+
+**This is exactly linear attention without decay, with the values replaced by $d$.** So once we have the whole chunk's $D$ (the $d_i$ stacked as rows), we can apply @eq-chunk-la directly^[This derivation differs from the original paper's [@yang2024parallelizing]; see "How the paper writes it" below for a comparison, or read the paper.]:
+
+$$
+O_{[n]} = Q\, S_{[n]} + (Q K^\top \odot M)\, D, \qquad
+S_{[n+1]} = S_{[n]} + K^\top D .
+$$ {#eq-chunk-delta}
+
+### What remains: the dependencies between the $d_t$
+
+$d_t$ contains $S_{t-1}$, so it still has to be computed in order. Substituting the cumulative sum above:
+
+$$
+d_t = \beta_t \Big(v_t - S_{[n]}^\top k_t - \sum_{i < t} (k_t^\top k_i)\, d_i\Big) .
+$$
+
+Note that $d_t$ depends on the earlier $d_i$ only through the **scalars** $k_t^\top k_i$. What used to be a product of dense $d_k \times d_k$ matrices is now the pairwise dot products of the keys in the chunk, just $C \times C$ numbers. In matrix form, the equations for the whole chunk are:
+
+$$
+\big(I + \mathrm{tril}(\mathrm{diag}(\beta)\, K K^\top, -1)\big)\, D = \mathrm{diag}(\beta)\,(V - K S_{[n]}) ,
+$$ {#eq-triangular}
+
+where $\mathrm{tril}(\cdot, -1)$ keeps only the strictly lower triangle. Call the matrix on the left $\mathbf{L}$; it is a **lower-triangular matrix with ones on the diagonal**.
+
+### The UT transform: solving for the whole chunk's $D$ at once
+
+The determinant of $\mathbf{L}$ is the product of its diagonal entries, which is 1, so it is invertible for any $\beta$ and $k$. With $T = \mathbf{L}^{-1} \mathrm{diag}(\beta)$:
+
+$$
+D = \underbrace{T\, V}_{U} - \underbrace{T\, K}_{W}\, S_{[n]} = U - W S_{[n]} .
+$$ {#eq-ut}
+
+This step is called the **UT transform** [@joffrain2006accumulating; @yang2024parallelizing]: instead of a vector-by-vector recurrence, build a $C \times C$ triangular matrix $T$ once and then do two matmuls. The inverse of a lower-triangular matrix can be computed by forward substitution (that is, Gaussian elimination); $T$ depends only on the chunk's keys and $\beta$, not on $d_v$, so it is cheap.
+
+The key point: **neither $U$ nor $W$ depends on $S_{[n]}$**. The whole algorithm therefore has three steps:
+
+1. **All chunks in parallel**: $\mathbf{L}$, $T$, $U = TV$, $W = TK$, and $QK^\top \odot M$.
+2. **Chunk by chunk, in order**: $D = U - W S_{[n]}$ and $S_{[n+1]} = S_{[n]} + K^\top D$. Each step is a matmul, $L/C$ steps in total.
+3. **All chunks in parallel**: $O_{[n]} = Q S_{[n]} + (QK^\top \odot M) D$.
+
+Check with a chunk of length 2: $d_v = 1$, initial state $S_{[n]} = (1, 1)^\top$, $k_1 = (1, 0)$, $k_2 = (0.6, 0.8)$, $\beta = 0.5$, $v = (2, 1)$, $q_1 = q_2 = (1, 1)$:
+
+$$
+\mathbf{L} = \begin{bmatrix} 1 & 0 \\ 0.3 & 1 \end{bmatrix}, \quad
+T = \begin{bmatrix} 0.5 & 0 \\ -0.15 & 0.5 \end{bmatrix}, \quad
+U = \begin{bmatrix} 1 \\ 0.2 \end{bmatrix}, \quad
+W S_{[n]} = \begin{bmatrix} 0.5 \\ 0.55 \end{bmatrix}, \quad
+D = \begin{bmatrix} 0.5 \\ -0.35 \end{bmatrix},
+$$
+
+where $\mathbf{L}_{21} = \beta_2 (k_2^\top k_1) = 0.5 \times 0.6 = 0.3$. Plugging into @eq-chunk-delta gives $O = (2.5, 2.01)$ and $S_{[n+1]} = (1.29, 0.72)^\top$.
+
+For comparison, run the delta rule token by token:
+
+- **Token 1**: read the old value $k_1^\top S_{[n]} = 1$; the correction is $d_1 = 0.5 \times (2 - 1) = 0.5$; the state becomes $S_1 = (1, 1) + (1, 0) \times 0.5 = (1.5, 1)$, and the output is $o_1 = q_1^\top S_1 = 2.5$.
+- **Token 2**: read the old value $k_2^\top S_1 = 0.6 \times 1.5 + 0.8 \times 1 = 1.7$; the correction is $d_2 = 0.5 \times (1 - 1.7) = -0.35$; the state becomes $S_2 = (1.5, 1) + (0.6, 0.8) \times (-0.35) = (1.29, 0.72)$, and the output is $o_2 = 1.29 + 0.72 = 2.01$.
+
+The outputs and final state match the chunkwise result, and the corrections $(d_1, d_2) = (0.5, -0.35)$ from the recurrence are exactly the $D$ solved by the UT transform: the UT transform solves these two recurrence steps in one go.
+
+::: {.callout-note collapse="true"}
+## Derivation: understanding $\mathbf{L}^{-1}$ as a series
+This form is just the scalar expansion of $1/(1+x)$ moved to matrices, plus one property of strictly lower-triangular matrices.
+
+**Step 1: the scalar version.** For $|x| < 1$,
+
+$$
+\frac{1}{1 + x} = 1 - x + x^2 - x^3 + \cdots
+$$
+
+A small property to note: $(1 + x)(1 - x + x^2) = 1 - x^3$.
+
+**Step 2: moving to matrices.** Write $\mathbf{L} = I + N$, where $N$ is the part of $\mathbf{L}$ below the diagonal. By analogy, multiply back:
+
+$$
+(I + N)(I - N + N^2) = I - N + N^2 + N - N^2 + N^3 = I + N^3 .
+$$
+
+The middle terms cancel in pairs, leaving $I + N^3$. So **as long as $N^3 = 0$, $I - N + N^2$ is exactly the inverse of $\mathbf{L}$**. The scalar version needs infinitely many terms and is only an approximation; here, once some power of $N$ becomes 0, the series stops after finitely many terms and is exact.
+
+**Step 3: why high powers of $N$ vanish.** $N$ is strictly lower triangular (zero on and above the diagonal). For $3 \times 3$:
+
+$$
+N = \begin{bmatrix} 0 & 0 & 0 \\ a & 0 & 0 \\ b & c & 0 \end{bmatrix}, \qquad
+N^2 = \begin{bmatrix} 0 & 0 & 0 \\ 0 & 0 & 0 \\ ca & 0 & 0 \end{bmatrix}, \qquad
+N^3 = 0 .
+$$
+
+Each multiplication by $N$ shifts the nonzero entries one diagonal further toward the lower-left corner. A $3 \times 3$ matrix has room for only two such shifts, so $N^3 = 0$. In general a $C \times C$ strictly lower-triangular matrix satisfies $N^C = 0$ (such a matrix is called nilpotent), so
+
+$$
+\mathbf{L}^{-1} = I - N + N^2 - N^3 + \cdots \pm N^{C-1} .
+$$
+
+**Step 4: a numerical check.** Take $a = 0.3$, $b = 0.2$, $c = 0.5$:
+
+$$
+\mathbf{L} = \begin{bmatrix} 1 & 0 & 0 \\ 0.3 & 1 & 0 \\ 0.2 & 0.5 & 1 \end{bmatrix}, \qquad
+\mathbf{L}^{-1} = I - N + N^2 = \begin{bmatrix} 1 & 0 & 0 \\ -0.3 & 1 & 0 \\ -0.2 + 0.5 \times 0.3 & -0.5 & 1 \end{bmatrix}
+= \begin{bmatrix} 1 & 0 & 0 \\ -0.3 & 1 & 0 \\ -0.05 & -0.5 & 1 \end{bmatrix}.
+$$
+
+Multiplying back, row 3 gives $(0.2, 0.5, 1) \cdot (1, -0.3, -0.05) = 0.2 - 0.15 - 0.05 = 0$, $(0.2, 0.5, 1) \cdot (0, 1, -0.5) = 0.5 - 0.5 = 0$ and $(0.2, 0.5, 1) \cdot (0, 0, 1) = 1$: exactly row 3 of the identity.
+
+**What the form means: a sum over paths.** The lower-left entry $-0.2 + 0.5 \times 0.3$ has two parts:
+
+- $-b = -0.2$: the third correction $d_3$ depends **directly** on the first; this is the $N$ term, one step from 3 to 1;
+- $+ca = 0.15$: $d_3$ depends on $d_2$, which in turn depends on $d_1$; this is the $N^2$ term, 3 → 2 → 1 with one stop in between.
+
+So $(N^m)_{ti}$ collects all paths of $m$ steps from $t$ to $i$, each edge weighted by $\beta (k^\top k)$; $\mathbf{L}^{-1}$ adds up paths of every length with alternating signs. The interactions hidden in the dense matrix product are broken down into these scalar sums over paths.
+
+The series is only for **understanding** what $\mathbf{L}^{-1}$ looks like. In practice it is computed by forward substitution (Gaussian elimination): solve for $d_1$, substitute to get $d_2$, then $d_3$, with exactly the same result.
+:::
+
+### Where did the dense product go: the WY representation
+
+The difficulty, as we said, was the dense product $A_C \cdots A_1$ inside a chunk. Yet the UT-transform derivation never computed it explicitly. Where did it go?
+
+**Find it in the chunkwise formulas.** Substitute $D = U - W S_{[n]}$ into the state update:
+
+$$
+S_{[n+1]} = S_{[n]} + K^\top D = S_{[n]} + K^\top (U - W S_{[n]}) = \big(I - K^\top W\big)\, S_{[n]} + K^\top U .
+$$
+
+On the other hand, unrolling the recurrence, the old state $S_{[n]}$ goes through exactly $A_C \cdots A_1$ over the chunk: $S_{[n+1]} = (A_C \cdots A_1)\, S_{[n]} + (\text{what the chunk newly writes})$. The two expressions agree for every $S_{[n]}$, so:
+
+$$
+A_C \cdots A_1 = I - K^\top W .
+$$
+
+The product is hidden in $W$: a dense $d_k \times d_k$ matrix is written as the identity minus $C$ outer products $k_i w_i^\top$.
+
+**Why must the product take this form?** Multiply out two transition matrices:
+
+$$
+\begin{aligned}
+A_2 A_1 &= (I - \beta_2 k_2 k_2^\top)(I - \beta_1 k_1 k_1^\top) \\
+&= I - \beta_1 k_1 k_1^\top - \beta_2 k_2 k_2^\top + \beta_2 \beta_1\, k_2 (k_2^\top k_1)\, k_1^\top .
+\end{aligned}
+$$
+
+The last term is a cross term, but $k_2^\top k_1$ in the middle is a scalar, so it is still an outer product "led by $k_2$". Grouping the terms by their left vector:
+
+$$
+A_2 A_1 = I - k_1 \underbrace{\big(\beta_1 k_1\big)^\top}_{w_1^\top} - k_2 \underbrace{\big(\beta_2 k_2 - \beta_2 (k_2^\top k_1)\, \beta_1 k_1\big)^\top}_{w_2^\top}
+= I - k_1 w_1^\top - k_2 w_2^\top .
+$$
+
+Multiplying by $A_3$ adds terms led by $k_3$ plus cross terms between $k_3$ and the earlier ones; each cross term has a dot product between keys in the middle, again a scalar, so it merges into the $k_3$ term. However many factors we multiply, the result is always "the identity minus some outer products led by keys", $C$ of them in total.
+
+Grouping the same way gives the general recurrence for $w$. Put it next to the recurrence for $d$:
+
+$$
+\begin{aligned}
+d_t &= \beta_t \Big(\big(v_t - S_{[n]}^\top k_t\big) - \sum_{i<t} (k_t^\top k_i)\, d_i\Big), \\
+w_t &= \beta_t \Big(\quad k_t \quad - \sum_{i<t} (k_t^\top k_i)\, w_i\Big).
+\end{aligned}
+$$
+
+They have exactly the same structure: $\beta_t$ times (its own target, minus the earlier terms weighted by $k_t^\top k_i$). The coefficients are identical; only the target differs. The target of $d$ is $v_t - S_{[n]}^\top k_t$ and that of $w$ is $k_t$. So they satisfy the same triangular system with different right-hand sides:
+
+$$
+\mathbf{L}\, D = \mathrm{diag}(\beta)\,(V - K S_{[n]}), \qquad
+\mathbf{L}\, W = \mathrm{diag}(\beta)\, K .
+$$
+
+The second system's solution is $W = \mathbf{L}^{-1} \mathrm{diag}(\beta) K = T K$, exactly the $W$ defined by the UT transform.
+
+This is the **WY representation** used in numerical linear algebra for products of Householder matrices [@bischof1987wy]; $I - \beta k k^\top$ is a generalized Householder matrix. Another way to see it: each $A_t$ only changes the component along $k_t$, so the change from the whole product always lies in the subspace spanned by the chunk's keys, and $C$ outer products along the keys are enough to represent it.
+
+::: {.callout-note collapse="true"}
+## How the paper writes it
+@yang2024parallelizing uses the column convention (the state is $d_v \times d_k$). It first splits the state into "the old state through the product" and "what the chunk newly writes", derives recurrences for $w$ and $u$ separately, and proves the WY representation by induction. Both routes give the same result:
+
+- the paper's $u$ is the value of $d$ when $S_{[n]} = 0$ (only new writes);
+- the paper's $w$ satisfies $d = -w\, S_{[n]}$ (no new writes, only erasure of the old state);
+- the equations are linear, so $d = u - w S_{[n]}$. The $U - W S^\top$ in the paper's Eqs. (8)–(9) is this post's $D$.
+
+The pseudocode in the paper's appendix uses this post's row convention and matches the three steps above.
+:::
+
+### The fully parallel form
+
+If the whole sequence is a single chunk ($C = L$, zero initial state), then $D = TV$ and $O = (QK^\top \odot M)\, T\, V$. $\mathcal{A} = (QK^\top \odot M)\, T$ is DeltaNet's equivalent "attention matrix", with entries $\mathcal{A}_{ij} = \beta_j\, k_j^\top (A_{j+1}^\top \cdots A_i^\top)\, q_i$ ($j \le i$, where $A_t$ are the transition matrices)^[In @yang2024parallelizing, the elementwise formula in the main text omits $\beta_j$; the matrix form $(QK^\top \odot M)\,T$ is correct, since $\beta$ is already inside $T$.]. But computing $T$ means inverting an $L \times L$ matrix at $O(L^3)$ cost, so this form is not used for training.
+
+## The gated version: chunking Gated DeltaNet
+
+Gated DeltaNet's transition is $\alpha_t (I - \beta_t k_t k_t^\top)$. Since $\alpha_t$ is a scalar, it commutes with any matrix, so the product splits into "the product of scalar decays" times "the product of Householder matrices". We only need to add the $\gamma$ and $\Gamma$ from the scalar-gate section to the DeltaNet derivation:
+
+$$
+\begin{aligned}
+\mathbf{L} &= I + \mathrm{tril}\big(\mathrm{diag}(\beta)\,(\Gamma \odot K K^\top), -1\big), \qquad T = \mathbf{L}^{-1}\mathrm{diag}(\beta), \\
+U &= T V, \qquad W = T\,(\gamma \odot K), \qquad D = U - W S_{[n]}, \\
+O_{[n]} &= (\gamma \odot Q)\, S_{[n]} + (Q K^\top \odot \Gamma)\, D, \\
+S_{[n+1]} &= \gamma_C\, S_{[n]} + \big((\gamma_C / \gamma) \odot K\big)^\top D .
+\end{aligned}
+$$ {#eq-chunk-gdn}
+
+Every decay follows "from where it was written to where it is used": the old state read by token $r$ is multiplied by $\gamma_r$; token $i$'s correction read by token $r$ by $\gamma_r / \gamma_i$; and passed to the end of the chunk, by $\gamma_C / \gamma_i$.
+
+§3.3 of @yang2025gated gives the same algorithm, but in the printed output formula the mask is written as $M$; it should be $\Gamma$ (I checked numerically: using $M$ gives the wrong result). Also, the paper computes $W$ with the ungated $T$ and then multiplies in the decays; as above, a single gated $T$ gives both $U$ and $W$.
+
+**Why a scalar gate?** With a per-dimension gate like GLA's, $\Gamma$ would become $C \times C \times d$ and would appear in two places, $KK^\top$ (building $\mathbf{L}$) and $QK^\top$ (computing the output). GLA's precision problem would show up twice, and the algorithm would become much more complex. So per-dimension gates are not impossible, just more expensive: combining them with the delta rule is the direction of later work such as KDA.
+
+::: {.callout-tip collapse="true"}
+## Code: chunkwise Gated DeltaNet compared with the recurrence
+The PyTorch code below implements @eq-chunk-gdn with chunk length 16. The sequence length is deliberately 100, so the last chunk is shorter than 16.
+
+```python
+import torch
+torch.set_default_dtype(torch.float64)
+
+def recurrent_gdn(q, k, v, alpha, beta):
+    """Token by token: S_t = α_t (I − β_t k_t k_tᵀ) S_{t−1} + β_t k_t v_tᵀ"""
+    S = torch.zeros(k.shape[1], v.shape[1])
+    out = []
+    for t in range(k.shape[0]):
+        S = alpha[t] * S
+        S = S + beta[t] * torch.outer(k[t], v[t] - k[t] @ S)
+        out.append(q[t] @ S)
+    return torch.stack(out)
+
+def chunk_gdn(q, k, v, alpha, beta, C=16):
+    """Chunkwise: UT transform and matmuls within a chunk, only the state S between chunks"""
+    S = torch.zeros(k.shape[1], v.shape[1])
+    out = []
+    for s in range(0, k.shape[0], C):
+        Q, K, V = q[s:s+C], k[s:s+C], v[s:s+C]
+        a, b = alpha[s:s+C], beta[s:s+C]
+        g = torch.cumsum(torch.log(a), 0)                     # log of the in-chunk cumulative decay: log γ_r
+        Gam = torch.exp(g[:, None] - g[None, :]).tril()       # Γ_ri = γ_r / γ_i (i ≤ r)
+        L = torch.eye(len(a)) + (b[:, None] * Gam * (K @ K.T)).tril(-1)
+        T = torch.linalg.solve_triangular(L, torch.diag(b), upper=False)  # T = L⁻¹ diag(β)
+        U = T @ V
+        W = T @ (torch.exp(g)[:, None] * K)
+        D = U - W @ S                                         # the correction actually written at each step
+        out.append((torch.exp(g)[:, None] * Q) @ S + ((Q @ K.T) * Gam) @ D)
+        S = torch.exp(g[-1]) * S + (torch.exp(g[-1] - g)[:, None] * K).T @ D
+    return torch.cat(out)
+
+torch.manual_seed(0)
+L, dk, dv = 100, 8, 4
+q, k, v = torch.randn(L, dk), torch.randn(L, dk), torch.randn(L, dv)
+k = k / k.norm(dim=-1, keepdim=True)                          # L2-normalize the keys
+alpha = torch.rand(L) * 0.5 + 0.5                             # forget gate in (0.5, 1)
+beta = torch.rand(L)                                          # write strength in (0, 1)
+print((chunk_gdn(q, k, v, alpha, beta) - recurrent_gdn(q, k, v, alpha, beta)).abs().max())   # ~1e-15
+ones = torch.ones(L)                                          # α = 1: reduces to DeltaNet
+print((chunk_gdn(q, k, v, ones, beta) - recurrent_gdn(q, k, v, ones, beta)).abs().max())     # ~1e-15
+```
+
+This is only a reference implementation to illustrate the algorithm. A real kernel also has to handle tiled loading, precision and the backward pass; the fla library has a complete implementation [@yang2024fla].
+:::
+
+## The hardware cost: the key dimension can't be tiled
+
+The algorithm settles whether the computation can be written as matmuls, but DeltaNet has a hardware limitation that GLA doesn't.
+
+GLA's state update is elementwise: each row of the state (each key dimension) evolves on its own, independent of the others. So a kernel can split $d_k$ into blocks and hand them to different thread blocks, and each head's key dimension can be large (GLA uses 256 per head).
+
+DeltaNet can't. Every chunk computes $W S_{[n]}$, i.e. reads the old values, which requires a sum over the **entire** key dimension, and the result is immediately used to update the state. Reading and writing alternate in every chunk, so if $d_k$ were split across thread blocks, they would have to synchronize at every step. Real kernels therefore let one thread block own the whole key dimension. It is a situation similar to FlashAttention, which needs the complete $q^\top k$ before it can apply exp [@yang2024parallelizing]. As of November 2026, fla's implementation keeps the whole key dimension in one thread block's registers and supports at most 256 dimensions.
+
+Comparing the two dimensions side by side (for tiling $d_v$, see the footnote in "Data movement matters too"):
+
+| | Tile along $d_v$ | Tile along $d_k$ |
+|---|---|---|
+| GLA | Yes; blocks are fully independent, no communication | Yes: blocks don't depend on each other during the sweep; only the output $O = QS$ needs its partial sums added at the end |
+| DeltaNet / Gated DeltaNet | Yes; blocks are fully independent, no communication | No: every chunk first sums over the whole key dimension (reading old values) and then uses the result to update the state, so blocks must synchronize at every step |
+
+: Whether each model can be tiled along each dimension {#tbl-tiling}
+
+The difference comes down to whether the state update contains a *read*: GLA's update is just elementwise decay and writing, so each entry of the state depends only on itself; DeltaNet first reads the old value at every step, and that read couples all entries along the key dimension. The value dimension is independent in both models, so tiling along $d_v$ is always safe.
+
+This has two consequences:
+
+- **Slower**: DeltaNet trains somewhat slower than GLA [@yang2024parallelizing]; Gated DeltaNet and DeltaNet have about the same throughput, both slightly below Mamba2 [@yang2025gated].
+- **Smaller state**: a larger head dimension takes more on-chip storage and runs slower, so experiments usually use 128. The ablation in @yang2025gated finds 128 to be a trade-off between quality and efficiency. A smaller state also affects recall: as mentioned in Part 2, the 1.3B DeltaNet is worse than GLA on recall tasks, and @yang2024parallelizing attributes this to its smaller state.
+
+One direction proposed by @yang2024parallelizing is a block-diagonal transition matrix: key dimensions are coupled only within blocks of 128, each block fits in on-chip storage, and the total head dimension can be larger. I haven't found a paper that has studied this idea yet; if you're interested, it may be worth exploring how to implement it. Note that the common multi-head DeltaNet is itself a special case of block-diagonal structure: each head's keys live in their own slice of dimensions, except that the values are split as well. Block-diagonal transitions for general linear RNNs have been studied, for example BD-LRU [@dubinin2026improved].
+
+## Summary
+
+| Model | Transition $A_t$ | Within-chunk method | Things to watch |
+|---|---|---|---|
+| Linear Attention | $I$ | Masked matmul | — |
+| Mamba2 | $\alpha_t I$ | Decay is a $C \times C$ matrix $\Gamma$ | Compute $\Gamma$ in log space |
+| GLA | $\mathrm{diag}(\alpha_t)$ | Split the decay onto $q$ and $k$ | Secondary chunking to avoid overflow |
+| DeltaNet | $I - \beta_t k_t k_t^\top$ | UT transform: solve a $C \times C$ triangular system | The key dimension can't be tiled |
+| Gated DeltaNet | $\alpha_t (I - \beta_t k_t k_t^\top)$ | UT transform + $\Gamma$ | Scalar gate; per-dimension gates need a much more complex algorithm |
+
+: Chunkwise algorithms for each model {#tbl-chunk-summary}
+
+All these algorithms share one idea: **compress the within-chunk dependencies into small $C \times C$ matrices** (the scalar-decay $\Gamma$, DeltaNet's $T$), so that everything else is matmuls that tensor cores can handle. What can't be compressed, such as GLA's per-dimension decay, needs tricks like secondary chunking to deal with precision. And the more complex the transition matrix, the higher the price on hardware, such as DeltaNet's key dimension being impossible to tile.
+
+::: {.callout-note collapse="true"}
+## Appendix: errata I found while reading the papers
+These are issues I found while reading and checked numerically, for reference when comparing with the originals:
+
+- **GLA** (arXiv v6) §2.2: the cost of $K_{[i]}^\top V_{[i]}$ is written as $O(C^2 d)$; it should be $O(C d^2)$. The final total $O(LCd + Ld^2)$ is correct.
+- **GLA** appendix: the formula for $\nabla_{\log b_t}$ is stated at the start as $k_t \odot \nabla k_t - q_t \odot \nabla q_t$, with the sign flipped; the end of the same derivation and the main text both give $q_t \odot \nabla q_t - k_t \odot \nabla k_t$.
+- **GLA** appendix, Listing 1: the indices `a[i]` and `B[i]` in the first loop should be `a[i*C+j]` and `B[i*C+j]`.
+- **DeltaNet** (@yang2024parallelizing, arXiv v6) §3.2: the elementwise formula for the fully parallel form omits $\beta_j$.
+- **Gated DeltaNet** (@yang2025gated, arXiv v3) §3.3: the mask $M$ in the output formula should be $\Gamma$.
+:::
+
+## References
+
+::: {#refs}
+:::

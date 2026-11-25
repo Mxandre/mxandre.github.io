@@ -1,0 +1,478 @@
+---
+title: "让 Attention 更快（2）：Linear Attention 如何管理记忆"
+subtitle: "状态只进不出怎么办：按时间遗忘，还是按内容覆盖"
+description: "Linear attention 把全部历史压进一个固定大小的状态，而且只加不减。这一篇介绍两条改造思路：遗忘门让旧信息随时间淡出，delta rule 按内容精确地覆盖旧信息；最后介绍把两者结合起来的 Gated DeltaNet。"
+date: "2026-11-25"
+categories: [attention, linear-attention, delta-rule]
+bibliography: references.bib
+---
+
+::: {.callout-note}
+English version: [Read in English](en.qmd)
+
+这是 Attention 系列的第 2 篇。[第 1 篇](../attention-01/index.qmd)介绍了 FlashAttention 和 Linear Attention，结尾留下了一个问题：linear attention 的状态只会累加，记忆有上限。这一篇讲后来的模型怎样改造「写入规则」。这些改造会让训练变复杂，[第 3 篇](../attention-03/index.qmd)再讲它们怎样仍然能并行训练、跑得快。
+
+如果有读者发现文中有错误或不准确的地方，欢迎在文末的评论区指出。
+:::
+
+::: {.callout-tip}
+## 阅读建议
+- 记号沿用第 1 篇：key、query、value 都是列向量，状态 $S = \sum_i k_i v_i^\top$ 是一个 $d_k \times d_v$ 的矩阵，用 $q^\top S$ 读取。为了简洁，本文省略特征映射 $\phi$（可以认为它已经被吸收进 $k$ 和 $q$ 里），也省略分母。
+- 例子都沿用第 1 篇「有限的记忆」一节的设定：2 维的 key，独热的 value。
+- 公式推导都放在可折叠的框里，第一次读可以跳过。
+:::
+
+## 回顾：只进不出的记忆
+
+第 1 篇把 linear attention 的状态 $S$ 看成一个存储器：每来一个词，就执行一次 $S \mathrel{+}= k\, v^\top$，把 value 按 key 存进去；读取时用 $q^\top S$ 去查。这个存储器有两个问题。
+
+**第一，容量有限。** $d$ 维的 key 最多只能让 $d$ 条信息互不干扰。第 1 篇的例子里，2 维空间存了 3 个 key：$k_1 = (1, 0)$、$k_2 = (0, 1)$ 和斜着的 $k_3 = (0.707, 0.707)$，用 $k_1$ 去读，会读出 $v_1 + 0.707\, v_3$，这就是串扰。
+
+**第二，旧信息删不掉，也改不了。** 状态只会累加。假设同一个 key 先后对应过两个值：先存了 $k_1 \to v_1$，后来这个 key 的内容更新成了 $v_3$。linear attention 会把两次写入叠加在一起：
+
+$$
+S = k_1 v_1^\top + k_1 v_3^\top, \qquad k_1^\top S = v_1 + v_3 = (1, 0, 1).
+$$
+
+读出来的是新旧两个值各占一半的混合，模型分不清哪个是现在的答案。上下文越长，这样无法清理的旧信息就越多，有限的容量被它们占满。
+
+后来的模型几乎都在改同一个地方：**写入规则**。把各种改法写成统一的形式：
+
+$$
+S_t = A_t\, S_{t-1} + \text{（写入项）},
+$$ {#eq-general}
+
+$A_t$ 是一个 $d_k \times d_k$ 的矩阵，从左边乘到状态上，决定每一步怎样处理旧的记忆。
+
+::: {.callout-note collapse="true"}
+## 一些自己的思考：这个形式和 LSTM 的联系
+我看到这一个形式的时候想到我之前也做过 RNN 相关的研究，而 @eq-general 和 RNN 的更新规则长得很像。LSTM [@hochreiter1997long] 的记忆单元是这样更新的（遗忘门由 @gers2000learning 加入）：
+
+$$
+c_t = f_t \odot c_{t-1} + i_t \odot g_t, \qquad
+f_t = \sigma(W_f x_t + U_f h_{t-1}), \qquad
+h_t = o_t \odot \tanh(c_t).
+$$
+
+逐项对照：
+
+| | LSTM | 本文的模型 |
+|---|---|---|
+| 状态 | 向量 $c_t$（$d$ 维） | 矩阵 $S_t$（$d_k \times d_v$） |
+| 遗忘 | 遗忘门 $f_t \odot c_{t-1}$ | $\alpha_t S_{t-1}$（GLA 是 $\mathrm{diag}(\alpha_t)\, S_{t-1}$） |
+| 写入强度 | 输入门 $i_t$ | $\beta_t$ |
+| 写入的内容 | $g_t$，逐元素写入 | $k_t v_t^\top$，按 key 寻址的外积 |
+| 门依赖什么 | $x_t$ **和上一步的** $h_{t-1}$ | **只依赖** $x_t$ |
+
+xLSTM 里的 mLSTM [@beck2024xlstm] 就是两者的直接结合：$S_t = f_t S_{t-1} + i_t\, v_t k_t^\top$，一个状态是矩阵的 LSTM。
+
+所以可以说，遗忘门、写入门这些设计，是从门控 RNN 那里继承来的经验。Gated DeltaNet 的论文也把遗忘门称为「源自门控 RNN 的经典概念」[@yang2025gated]。但这些模型同时**去掉**了 LSTM 的两样东西：
+
+1. **门不再依赖上一步的隐藏状态。** 比如 $\alpha = (0.5, 0.8, 0.9)$ 在拿到输入时就全部已知，第 1 个词的内容到第 3 步时的系数 $0.8 \times 0.9 = 0.72$ 不用跑递推就能算出来，所以可以分块、并行地计算。LSTM 的 $f_2$ 要用到 $h_1$，必须等第 1 步算完才知道，只能一步一步地走。
+2. **相邻两步之间没有非线性。** 状态更新关于 $S$ 是线性的，所以叫线性 RNN。
+
+再加上把状态从向量扩成矩阵（来自快速权重的思路 [@schlag2021linear]），容量也大了很多。
+
+第 1 篇是从「RNN 训练慢，所以有了 Transformer」讲起的。到了 linear attention，模型又变回了 RNN，只不过这一次刻意做成了线性的：保留 RNN 关于门控的经验，去掉阻碍并行训练的非线性依赖，再用矩阵状态补上容量。
+:::
+
+| 模型 | $A_t$ | 写入项 | 思路 |
+|---|---|---|---|
+| Linear Attention [@katharopoulos2020transformers] | $I$ | $k_t v_t^\top$ | 只加不减 |
+| RetNet [@sun2023retentive] | $\gamma I$ | $k_t v_t^\top$ | 固定比例衰减 |
+| Mamba2 [@dao2024transformers] | $\alpha_t I$ | $k_t v_t^\top$ | 由输入决定的衰减（标量） |
+| GLA [@yang2024gated] | $\mathrm{diag}(\alpha_t)$ | $k_t v_t^\top$ | 由输入决定的衰减（每个 key 维度一个） |
+| DeltaNet [@schlag2021linear; @yang2024parallelizing] | $I - \beta_t k_t k_t^\top$ | $\beta_t k_t v_t^\top$ | 沿当前 key 的方向擦除再写入 |
+| Gated DeltaNet [@yang2025gated] | $\alpha_t (I - \beta_t k_t k_t^\top)$ | $\beta_t k_t v_t^\top$ | 两者结合 |
+
+: 各种模型的写入规则。$\gamma$ 是常数，$\alpha_t$、$\beta_t$ 由当前的输入算出^[这里只列出了主要的我调研到的更新法则，涵盖的可能并不完全，比如有其他基于这些基础更新法则的一些新的优化，这篇文章主要围绕是表中的这些基础更新法则。] {#tbl-transitions}
+
+表里分成了两条路：
+
+- **按时间遗忘**（RetNet、Mamba2、GLA）：每一步都让旧记忆衰减一点，越早的信息越淡。
+- **按内容覆盖**（DeltaNet）：只在新的 key 和旧记忆「撞上」的时候，才把那部分旧内容擦掉、换成新的。
+
+下面分别来看。
+
+## 第一条路：按时间遗忘
+
+### 固定比例的衰减：RetNet
+
+最简单的做法是每一步都把状态乘上一个小于 1 的常数 $\gamma$：
+
+$$
+S_t = \gamma\, S_{t-1} + k_t v_t^\top.
+$$
+
+把递推展开，第 $i$ 个词写入的内容，到第 $t$ 步时只剩下 $\gamma^{t-i}$ 倍：
+
+$$
+S_t = \sum_{i \le t} \gamma^{t-i}\, k_i v_i^\top.
+$$
+
+越早的信息越淡，旧信息自然地给新信息腾出了地方。RetNet [@sun2023retentive] 用的就是这种衰减^[RetNet 实际上给不同的头设置了不同的 $\gamma$，让有的头记得长、有的头记得短；它还对 $q$、$k$ 做了类似 RoPE 的旋转。这里只保留衰减这一部分。]。$\gamma$ 决定了记忆有多长：
+
+- $\gamma = 0.5$：5 步之后只剩 $0.5^5 \approx 0.03$，半衰期是 1 个词；
+- $\gamma = 0.9$：5 步之后还剩 $0.9^5 \approx 0.59$，半衰期约 6.6 个词。
+
+问题在于，**衰减不看内容**。一条重要的信息和一句无关的废话，都按同样的速度变淡。$\gamma$ 大，有用的信息留得住，废话也清不掉；$\gamma$ 小，废话清得快，有用的信息也跟着丢了。
+
+### 让输入决定遗忘：Mamba2 与 GLA
+
+改进的方向很自然：让衰减率 $\alpha_t$ 由当前的输入决定，模型自己判断此刻该不该忘。这种「由输入决定」的机制，Mamba [@gu2023mamba] 称为选择性（selection）。
+
+举个例子：一条重要信息写入之后，后面跟着 5 个普通的词，模型对它们输出 $\alpha_t = 0.99$，5 步之后这条信息还剩 $0.99^5 \approx 0.95$。然后遇到一个话题切换的词，模型输出 $\alpha_t = 0.05$，状态里的旧内容一下子被清掉，只剩 $0.95 \times 0.05 \approx 0.05$。
+
+这样就能做到：该记的时候记得住，该忘的时候忘得快。按 $\alpha_t$ 的形状，又分成两种：
+
+- **Mamba2** [@dao2024transformers]：$\alpha_t$ 是一个标量，整个状态一起衰减^[第一代 Mamba [@gu2023mamba] 的门更细：状态里的每个元素都有自己的衰减率。但为了训练效率，它的状态只能做得很小（每个通道 16 维）。为什么会这样，下一篇讲训练效率时再展开。]。
+- **GLA** [@yang2024gated]：$\alpha_t$ 是一个 $d_k$ 维的向量，$A_t = \mathrm{diag}(\alpha_t)$，**每个 key 维度有自己的衰减率**。
+
+用第 1 篇的比喻，$S$ 是一个有 $d_k$ 个抽屉的柜子，$S$ 的每一行就是一个抽屉。GLA 可以给每个抽屉设置不同的清理速度。假设 $k_1$、$k_2$ 各存了一个 value，$S = k_1 v_1^\top + k_2 v_2^\top$，这一步的 $\alpha_t = (1, 0.1)$：
+
+$$
+\mathrm{diag}(1, 0.1)\, S = \begin{bmatrix} 1 & 0 & 0 \\ 0 & 0.1 & 0 \end{bmatrix}.
+$$
+
+用 $k_1$ 读，$v_1$ 完好无损；用 $k_2$ 读，$v_2$ 只剩 0.1。第一个抽屉原样保留，第二个抽屉几乎清空。
+
+GLA 的门是这样算的：$\alpha_t = \sigma(x_t W_1 W_2 + b)^{1/\tau}$，其中 $W_1 W_2$ 是一个秩为 16 的低秩投影，$\tau = 16$ 是一个温度。这个温度的作用是让模型一开始就倾向于记得长：初始化时 $\sigma(\cdot) \approx 0.5$，如果不加温度，$\alpha = 0.5$，半衰期只有 1 个词；加上温度后 $\alpha = 0.5^{1/16} \approx 0.958$，半衰期正好是 $\tau = 16$ 个词。
+
+GLA 的论文做了消融，比较了几种门：没有门、固定的标量衰减、依赖输入的标量门、依赖输入且按维度的门。结论是一级比一级好：有门远好于没有门，依赖输入好于固定，按维度好于标量（见 @yang2024gated 的 Table 4）。
+
+### 这条路的局限：只能沿坐标轴遗忘
+
+GLA 已经能按维度挑着忘了，但「维度」是固定的坐标轴。如果一条信息的 key 是斜着的，它就分散在好几个抽屉里。
+
+回到存了 3 个 key 的例子，$S = k_1 v_1^\top + k_2 v_2^\top + k_3 v_3^\top$，其中 $k_3 = (0.707, 0.707)$。假设现在想忘掉 $v_3$，保留 $v_1$ 和 $v_2$：
+
+- 只清第二个抽屉，$\alpha = (1, 0.1)$：用 $k_3$ 去读，还能读出 $0.55\, v_3$，而 $v_2$ 却几乎没了；
+- 两个抽屉都清，$\alpha = (0.1, 0.1)$：$v_3$ 是清掉了，$v_1$ 和 $v_2$ 也只剩 0.1。
+
+按坐标轴衰减，没法只删掉一个斜着的 key 所对应的内容。要想按内容来删，需要另一种机制。
+
+## 第二条路：按内容覆盖（Delta Rule）
+
+### 先读出旧值，再写入新值
+
+Delta rule [@schlag2021linear] 的想法很直接：写入之前，先用当前的 key 把旧内容读出来，再决定怎样改写它。
+
+1. **读出旧值**：$v_t^{\text{old}} = S_{t-1}^\top k_t$，就是用 $k_t$ 去查当前的状态；
+2. **算出新值**：$v_t^{\text{new}} = \beta_t v_t + (1 - \beta_t)\, v_t^{\text{old}}$，$\beta_t \in (0, 1)$ 是「写入强度」，由输入决定；
+3. **替换**：把旧值擦掉，写入新值。
+
+$$
+S_t = S_{t-1} - k_t (v_t^{\text{old}})^\top + k_t (v_t^{\text{new}})^\top
+    = S_{t-1} + \beta_t\, k_t \big(v_t - v_t^{\text{old}}\big)^\top.
+$$ {#eq-delta}
+
+写入的不再是 $v_t$ 本身，而是它和旧值之间的差 $v_t - v_t^{\text{old}}$，这就是「delta」这个名字的由来。
+
+::: {.callout-note collapse="true"}
+## 推导：写成 $A_t S_{t-1} + \text{写入项}$ 的形式
+把 $v_t^{\text{old}} = S_{t-1}^\top k_t$ 代入 @eq-delta：
+
+$$
+S_t = S_{t-1} - \beta_t\, k_t k_t^\top S_{t-1} + \beta_t\, k_t v_t^\top
+    = (I - \beta_t\, k_t k_t^\top)\, S_{t-1} + \beta_t\, k_t v_t^\top.
+$$
+
+这就是 @tbl-transitions 里 DeltaNet 那一行：$A_t = I - \beta_t k_t k_t^\top$。注意 $A_t$ 依赖于 $k_t$，状态怎样被处理取决于当前写入的是什么内容。
+:::
+
+举个例子，沿用开头的设定：key 是 2 维的，value 是 3 维的独热向量，所以状态 $S$ 是一个 $2 \times 3$ 的矩阵，一开始全是 0。
+
+$$
+k_1 = \begin{bmatrix} 1 \\ 0 \end{bmatrix}, \qquad
+v_1 = \begin{bmatrix} 1 \\ 0 \\ 0 \end{bmatrix}, \qquad
+v_3 = \begin{bmatrix} 0 \\ 0 \\ 1 \end{bmatrix}.
+$$
+
+**第 1 步：写入 $k_1 \to v_1$。** 状态原本是空的，读出的旧值是 0，所以这一步和 linear attention 一样，直接写入（取 $\beta = 1$）：
+
+$$
+S = k_1 v_1^\top = \begin{bmatrix} 1 & 0 & 0 \\ 0 & 0 & 0 \end{bmatrix}.
+$$
+
+第一行对应 $k_1$ 的方向，存着 $v_1$；第二行对应另一个方向，还是空的。
+
+**第 2 步：同一个 key 写入新的值 $k_1 \to v_3$。** 先用 $k_1$ 读出旧值：$v^{\text{old}} = S^\top k_1 = (1, 0, 0) = v_1$。再按 @eq-delta 写入 $\beta\, k_1 (v_3 - v_1)^\top$，其中 $v_3 - v_1 = (-1, 0, 1)$：
+
+- **$\beta = 1$**：
+  $$
+  S = \begin{bmatrix} 1 & 0 & 0 \\ 0 & 0 & 0 \end{bmatrix} + \begin{bmatrix} -1 & 0 & 1 \\ 0 & 0 & 0 \end{bmatrix}
+    = \begin{bmatrix} 0 & 0 & 1 \\ 0 & 0 & 0 \end{bmatrix}.
+  $$
+  再用 $k_1$ 读，取出第一行 $(0, 0, 1) = v_3$，旧值被完整地替换掉了。
+- **$\beta = 0.5$**：写入的是一半的差值 $(-0.5, 0, 0.5)$，第一行变成 $(0.5, 0, 0.5)$，读出来新旧各占一半。$\beta$ 控制的是「替换多少」。
+
+作为对比，linear attention 在第 2 步直接加上 $k_1 v_3^\top$，第一行变成 $(1, 0, 1)$，读出的是 $v_1 + v_3$。delta rule 读出的是 $v_3$：**同一个 key 再次写入时，是更新而不是叠加。**
+
+### 几何视角：沿着 key 的方向擦除
+
+$A_t = I - \beta_t k_t k_t^\top$ 对状态做了什么？看它的特征值（假设 $k_t$ 已经归一化，$\|k_t\| = 1$）：
+
+- 沿着 $k_t$ 的方向：$A_t k_t = (1 - \beta_t)\, k_t$，这个方向上的内容被削掉 $\beta_t$ 那么多；
+- 和 $k_t$ 垂直的所有方向（一共 $d_k - 1$ 个）：特征值是 1，完全不受影响。
+
+$\beta_t = 1$ 时，$A_t$ 就是一个投影矩阵：把沿 $k_t$ 方向的内容全部擦掉，其他方向原封不动。以 $k_t = (0.6, 0.8)$ 为例：
+
+$$
+A_t = I - k_t k_t^\top = \begin{bmatrix} 0.64 & -0.48 \\ -0.48 & 0.36 \end{bmatrix}, \qquad
+A_t \begin{bmatrix} 0.6 \\ 0.8 \end{bmatrix} = \begin{bmatrix} 0 \\ 0 \end{bmatrix}, \qquad
+A_t \begin{bmatrix} 0.8 \\ -0.6 \end{bmatrix} = \begin{bmatrix} 0.8 \\ -0.6 \end{bmatrix}.
+$$
+
+和 GLA 比较一下（@fig-erase）：GLA 只能沿着固定的坐标轴衰减，delta rule 可以沿着**任意方向**擦除，方向由当前的 key 决定。
+
+::: {#fig-erase}
+{{< include _fig-erase.qmd >}}
+
+一步遗忘之后，几个已经存入的 key 各自变成了什么样（存储 $k\, v^\top$ 经过 $A_t$ 之后变成 $(A_t k)\, v^\top$，相当于 key 被改成了 $A_t k$）。左：GLA 按坐标轴衰减，凡是在第 2 维上有分量的 key 都被削弱了，包括斜着的 $k_3$。右：delta rule 只削掉沿当前 key 方向的分量。$a$ 和当前 key 同向，被完全擦掉；$b$ 和它垂直，完全不受影响；$c$ 只去掉了沿当前 key 的那一部分。
+:::
+
+### 容量满了之后：最新的最准
+
+delta rule 并没有增加容量：2 维的 key 仍然只能干净地存 2 条信息。它改变的是**容量满了之后怎么办**。
+
+还是存 3 个 key 的例子，设定和开头一样：$k_1 = (1, 0)$、$k_2 = (0, 1)$、$k_3 = (0.707, 0.707)$，$v_1, v_2, v_3$ 是 3 维的独热向量，状态 $S$ 是 $2 \times 3$ 的矩阵。
+
+**第 1 步：先存好 $k_1 \to v_1$ 和 $k_2 \to v_2$。** 两个 key 互相垂直，写第二个时读出的旧值是 0，所以 delta rule 和 linear attention 的结果一样：
+
+$$
+S = k_1 v_1^\top + k_2 v_2^\top = \begin{bmatrix} 1 & 0 & 0 \\ 0 & 1 & 0 \end{bmatrix}.
+$$
+
+两个方向各存了一个 value，2 维的容量已经用满了。
+
+**第 2 步：用 delta rule（$\beta = 1$）写入 $k_3 \to v_3$。** $k_3$ 是斜着的，和前两个 key 都有重叠。先用它读出旧值，也就是两行各取 0.707 再相加：
+
+$$
+v^{\text{old}} = S^\top k_3 = 0.707 \times (1, 0, 0) + 0.707 \times (0, 1, 0) = (0.707,\ 0.707,\ 0).
+$$
+
+要写入的差值是 $v_3 - v^{\text{old}} = (-0.707, -0.707, 1)$。$k_3$ 的两个分量都是 0.707，所以两行各加上 $0.707 \times (-0.707, -0.707, 1) = (-0.5, -0.5, 0.707)$：
+
+$$
+S = \begin{bmatrix} 1 & 0 & 0 \\ 0 & 1 & 0 \end{bmatrix} + \begin{bmatrix} -0.5 & -0.5 & 0.707 \\ -0.5 & -0.5 & 0.707 \end{bmatrix}
+  = \begin{bmatrix} 0.5 & -0.5 & 0.707 \\ -0.5 & 0.5 & 0.707 \end{bmatrix}.
+$$
+
+作为对比，linear attention 在第 2 步直接加上 $k_3 v_3^\top$，得到 $\begin{bmatrix} 1 & 0 & 0.707 \\ 0 & 1 & 0.707 \end{bmatrix}$，也就是第 1 篇里的那个状态。分别用 $k_3$ 和 $k_1$ 去读（$k_2$ 的情况和 $k_1$ 对称）：
+
+| 用哪个 key 读 | linear attention 读出 | delta rule 读出 |
+|---|---|---|
+| $k_3$ | $0.707\, v_1 + 0.707\, v_2 + v_3$ | $v_3$（完全准确） |
+| $k_1$ | $v_1 + 0.707\, v_3$ | $0.5\, v_1 - 0.5\, v_2 + 0.707\, v_3$ |
+
+: 2 维空间存 3 个 key 时，两种写入规则的读出结果 {#tbl-delta-crowded}
+
+delta rule 保证了**最新写入的内容能被精确读出**，代价是和它方向重叠的旧内容被改写了。linear attention 则是把所有内容叠在一起，谁都读不准。容量满了以后总要有所取舍，delta rule 选择优先保证新的内容。
+
+### 为什么要对 key 做 L2 归一化
+
+前面的分析都假设了 $\|k_t\| = 1$。如果不做归一化，沿 $k_t$ 方向的特征值是 $1 - \beta_t \|k_t\|^2$，真正起作用的是 $\beta_t \|k_t\|^2$ 这个乘积：
+
+- **可能发散**：$k = (3, 0)$、$\beta = 0.5$ 时，特征值是 $1 - 0.5 \times 9 = -3.5$。这个方向上的内容每一步都被乘以 $-3.5$，很快就会爆炸。稳定的条件是 $0 \le \beta_t \|k_t\|^2 \le 2$。
+- **擦除强度不受 $\beta$ 控制**：@schlag2021linear 用的是 L1 归一化（特征非负、各分量之和为 1），这能保证稳定，但 $\|k\|_2^2$ 的大小取决于 key 的形状。$d = 4$ 时，独热的 key 有 $\|k\|_2^2 = 1$，均匀分布的 key 只有 $0.25$。同样是 $\beta = 1$，前者完全擦除，后者只擦掉四分之一。
+
+@yang2024parallelizing 改成了 L2 归一化，$\|k_t\|_2 = 1$，于是特征值正好是 $1 - \beta_t$，擦除的强度完全由 $\beta_t$ 决定，$\beta_t = 1$ 就是完全替换。这个改动的效果很明显：在 340M 的模型上，只是把 L1 换成 L2，困惑度和常识推理的准确率就都有明显的提升（见 @yang2024parallelizing 的 Table 1）。
+
+### 另一种理解：每读一个词，做一步梯度下降
+
+把状态 $S$ 看成一个线性层的权重，它要学会把 key 映射到 value：希望 $S^\top k_t \approx v_t$。对第 $t$ 个词，定义一个平方损失：
+
+$$
+\mathcal{L}_t(S) = \tfrac{1}{2}\, \big\|S^\top k_t - v_t\big\|^2 .
+$$
+
+在 $S_{t-1}$ 处求梯度，再以 $\beta_t$ 为学习率走一步：
+
+$$
+S_t = S_{t-1} - \beta_t\, \nabla \mathcal{L}_t(S_{t-1}) = S_{t-1} + \beta_t\, k_t \big(v_t - S_{t-1}^\top k_t\big)^\top,
+$$
+
+正好就是 @eq-delta。所以 delta rule 就是：**每读一个词，用这个词的 (key, value) 对，对状态做一步梯度下降**。这个规则最早来自 1960 年的自适应滤波（Widrow–Hoff 规则，也叫 LMS 算法）[@widrow1960adaptive]。
+
+linear attention 也能放进这个框架，只是损失换成了线性的 $-k_t^\top S\, v_t$。它的梯度是常数 $-k_t v_t^\top$，和当前读得准不准无关。这就是两者的根本区别：
+
+- **平方损失**：梯度和误差成正比。已经记住的内容，误差为 0，不会再写入。
+- **线性损失**：不管记没记住，每次都照样叠加。
+
+用一个最简单的例子：状态是一个数，同一对 $(k, v) = (1, 2)$ 反复写入 4 次。
+
+| 写入次数 | 1 | 2 | 3 | 4 |
+|---|---|---|---|---|
+| linear attention | 2 | 4 | 6 | 8 |
+| delta rule（$\beta = 0.5$） | 1 | 1.5 | 1.75 | 1.875 |
+
+: 同一对 key-value 反复写入时，状态的变化 {#tbl-repeat}
+
+linear attention 越加越大，delta rule 收敛到正确的值 2：每写一次，误差减半。
+
+从这个角度看，状态 $S$ 是一组**快速权重**（fast weights）：模型的参数 $W_Q$、$W_K$、$W_V$ 是在整个数据集上训练出来的慢权重，而 $S$ 在每条序列里现场学习，序列结束就丢掉 [@schlag2021linear]。
+
+### 效果和代价
+
+@schlag2021linear 提出 DeltaNet 时，只能逐步递推地训练，规模上不去。@yang2024parallelizing 找到了并行训练的算法（下一篇的主题），把它扩展到了 1.3B 参数：
+
+- **合成的回忆任务**：在多查询关联回忆（MQAR）最难的设定下（序列长 512，64 对 key-value），DeltaNet 即使不加短卷积也能拿到满分。
+- **状态大小相同时，回忆更强**：340M 的模型里，DeltaNet 和 GLA 的状态一样大，在 SWDE、SQuAD、FDA 三个真实的回忆任务上，DeltaNet 都更好。
+- **但状态更小时会吃亏**：1.3B 的模型里，DeltaNet 的状态只有 GLA 的一半^[根源在于 DeltaNet 的状态在 key 维度上是耦合的：读旧值 $S^\top k_t$ 要对整个 key 维度求和，所以训练的 kernel 没法像 GLA 那样沿 key 维度切块，一个计算单元必须放下完整的 key 维度。head 维度越大，状态越占片上存储，训练也越慢，所以实验里每个头只取了 128；GLA 可以切块，每个头的 key 维度取到了 256。@yang2024parallelizing 在局限性一节也指出，这会限制 DeltaNet 的状态大小；@yang2025gated 的消融认为 128 是效果和效率之间的折中。具体的原因下一篇再讲。]，这三个任务上反而都不如 GLA（具体数字见 @yang2024parallelizing 的 Table 1）。
+
+它也有自己的短板：**没有办法快速清空记忆**。delta rule 只会沿着当前 key 的方向擦除，旧内容只要没被新的 key 碰到，就会一直留着。当上下文发生切换，前面的内容全都没用了的时候，它只能一个方向一个方向地慢慢擦。@yang2024parallelizing 也发现 DeltaNet 的长度外推能力不好，并推测原因是缺少衰减。
+
+## 两条路合在一起：Gated DeltaNet
+
+两种机制正好互补：遗忘门擅长快速、整体地清空，delta rule 擅长精确地改写。Gated DeltaNet [@yang2025gated] 把它们放进同一个更新里：
+
+$$
+S_t = \alpha_t \big(I - \beta_t\, k_t k_t^\top\big)\, S_{t-1} + \beta_t\, k_t v_t^\top .
+$$ {#eq-gdn}
+
+- $\alpha_t \to 0$：先把整个状态清空，再写入；
+- $\alpha_t \to 1$：退化成纯粹的 delta rule。
+
+举个例子，设定和前面一样：$k_1 = (1, 0)$、$k_2 = (0, 1)$，$v_1, v_2, v_3$ 是 3 维的独热向量，状态 $S$ 是 $2 \times 3$ 的矩阵。前文已经存好了 $k_1 \to v_1$ 和 $k_2 \to v_2$：
+
+$$
+S_{t-1} = \begin{bmatrix} 1 & 0 & 0 \\ 0 & 1 & 0 \end{bmatrix}.
+$$
+
+这时遇到一个话题切换：前面的内容都过时了，新话题里 $k_1$ 对应的是 $v_3$。模型输出 $\alpha_t = 0.05$、$\beta_t = 1$，并写入 $k_1 \to v_3$。因为 $\alpha_t$ 是标量，@eq-gdn 可以拆成两小步来算，先衰减、再按 delta rule 写入，结果一样：
+
+**第 1 步：整体衰减。** 整个状态乘以 0.05：
+
+$$
+\alpha_t S_{t-1} = \begin{bmatrix} 0.05 & 0 & 0 \\ 0 & 0.05 & 0 \end{bmatrix}.
+$$
+
+**第 2 步：在衰减后的状态上做 delta rule。** 用 $k_1$ 读出旧值 $(0.05, 0, 0)$，差值是 $v_3 - (0.05, 0, 0) = (-0.05, 0, 1)$，加到 $k_1$ 对应的第一行上：
+
+$$
+S_t = \begin{bmatrix} 0.05 & 0 & 0 \\ 0 & 0.05 & 0 \end{bmatrix} + \begin{bmatrix} -0.05 & 0 & 1 \\ 0 & 0 & 0 \end{bmatrix}
+    = \begin{bmatrix} 0 & 0 & 1 \\ 0 & 0.05 & 0 \end{bmatrix}.
+$$
+
+用 $k_1$ 读，得到干净的 $v_3$；用 $k_2$ 读，只剩 $0.05\, v_2$。把三种写入规则放在一起比较：
+
+| 写入规则 | 写入后的 $S_t$ | 用 $k_1$ 读 | 用 $k_2$ 读 |
+|---|---|---|---|
+| 只有遗忘门（$\alpha = 0.05$，直接累加） | $\begin{bmatrix} 0.05 & 0 & 1 \\ 0 & 0.05 & 0 \end{bmatrix}$ | $0.05\, v_1 + v_3$ | $0.05\, v_2$ |
+| 只有 delta rule（$\beta = 1$） | $\begin{bmatrix} 0 & 0 & 1 \\ 0 & 1 & 0 \end{bmatrix}$ | $v_3$ | $v_2$（旧话题还在） |
+| Gated DeltaNet（两者结合） | $\begin{bmatrix} 0 & 0 & 1 \\ 0 & 0.05 & 0 \end{bmatrix}$ | $v_3$ | $0.05\, v_2$ |
+
+: 话题切换时，三种写入规则的结果 {#tbl-gdn-example}
+
+只有遗忘门时，旧话题被清掉了，但 $k_1$ 读出来还混着一点 $v_1$。只有 delta rule 时，$k_1$ 被精确地改写了，但 $k_2$ 上的旧话题原封不动地留着。两者结合，旧话题被整体清掉，新内容也被精确写入。
+
+这里的 $\alpha_t$ 是一个标量，沿用了 Mamba2 的参数化，而不是 GLA 那样按维度的向量。原因在训练效率：标量可以和 $I - \beta_t k_t k_t^\top$ 交换顺序，按维度的向量不行，这会让并行训练的算法复杂很多（下一篇再讲）。把按维度的门和 delta rule 结合起来，是后来 KDA 等工作的方向。
+
+::: {.callout-tip collapse="true"}
+## 代码：一个函数写出四种写入规则
+下面的递推形式只用来演示，训练时并不这样逐步计算。同一个 key 先后写入两个不同的 value，再用它去读：
+
+```python
+import torch
+
+def recurrent(q, k, v, alpha=None, beta=None):
+    """统一的递推（行约定，S 是 d_k × d_v）：先按遗忘门衰减，再写入。"""
+    S = torch.zeros(k.shape[1], v.shape[1])
+    out = []
+    for t in range(k.shape[0]):
+        if alpha is not None:                       # 遗忘门：整个状态乘一个标量
+            S = alpha[t] * S
+        if beta is None:                            # 线性注意力：直接累加
+            S = S + torch.outer(k[t], v[t])
+        else:                                       # delta rule：先读旧值，再按 β 改写
+            v_old = k[t] @ S
+            S = S + beta[t] * torch.outer(k[t], v[t] - v_old)
+        out.append(q[t] @ S)
+    return torch.stack(out)
+
+k = torch.tensor([[1., 0.], [1., 0.]])               # 同一个 key 写入两次
+v = torch.tensor([[1., 0., 0.], [0., 0., 1.]])       # 先是 v1，后来改成 v3
+q = k
+print(recurrent(q, k, v)[-1])                                        # 线性注意力：[1, 0, 1]
+print(recurrent(q, k, v, alpha=torch.tensor([1., 0.5]))[-1])          # 遗忘门：[0.5, 0, 1]
+print(recurrent(q, k, v, beta=torch.tensor([1., 1.]))[-1])            # delta rule：[0, 0, 1]
+print(recurrent(q, k, v, alpha=torch.tensor([1., 0.5]), beta=torch.tensor([1., 1.]))[-1])  # 两者结合：[0, 0, 1]
+```
+
+遗忘门只能让旧值变淡，读出来仍然混着一半的 $v_1$；delta rule 直接把它替换成了 $v_3$。
+:::
+
+### 在线学习的视角
+
+上一节说 delta rule 是一步梯度下降。Gated DeltaNet 的论文借用 Longhorn [@liu2024longhorn] 的框架，把各种模型统一成了一道在线学习的优化题：每一步选一个新状态 $S$，在「别离旧状态太远」和「写入新信息」之间取平衡。
+
+| 模型 | 每一步要最小化的目标 | 解出来的更新 |
+|---|---|---|
+| Linear Attention | $\|S - S_{t-1}\|_F^2 - 2\, k_t^\top S\, v_t$ | $S_{t-1} + k_t v_t^\top$ |
+| Mamba2 | $\|S - \alpha_t S_{t-1}\|_F^2 - 2\, k_t^\top S\, v_t$ | $\alpha_t S_{t-1} + k_t v_t^\top$ |
+| DeltaNet | $\|S - S_{t-1}\|_F^2 - 2\, k_t^\top S\, \beta_t (v_t - S_{t-1}^\top k_t)$ | $(I - \beta_t k_t k_t^\top) S_{t-1} + \beta_t k_t v_t^\top$ |
+| Gated DeltaNet | $\|S - \alpha_t S_{t-1}\|_F^2 - 2\, k_t^\top S\, \beta_t (v_t - \alpha_t S_{t-1}^\top k_t)$ | $\alpha_t (I - \beta_t k_t k_t^\top) S_{t-1} + \beta_t k_t v_t^\top$ |
+
+: 在线学习视角下的几种模型（改写自 @yang2025gated 的 Table 1，换成了本文的行约定） {#tbl-online}
+
+第一项 $\|S - S_{t-1}\|_F^2$ 是一个正则项：新状态离旧状态越远，代价越大。它的作用是保留记忆，问题也出在这里。用一个标量的例子：旧状态 $s_{\text{old}} = 5$，新来一对 $k = 1$、$v = 1$。
+
+- **linear attention**：目标是 $(s - 5)^2 - 2s$，最小值在 $s = 6$，旧信息被完整地保留。如果想忘掉旧信息、只留下新的（$s = 1$），正则项的代价是 $(1 - 5)^2 = 16$，非常大，所以最优解永远不会这样选。
+- **加入 $\alpha = 0.1$**：目标变成 $(s - 0.5)^2 - 2s$，最小值在 $s = 1.5$，旧信息基本被清掉了。
+
+也就是说，$\alpha_t$ 并没有削弱正则项，而是**把锚点从 $S_{t-1}$ 挪到了 $\alpha_t S_{t-1}$**，让模型可以在需要的时候离开旧状态。从梯度下降的角度看，这相当于给快速权重加了 weight decay。
+
+::: {.callout-note collapse="true"}
+## 推导：以 linear attention 为例
+对目标 $\|S - S_{t-1}\|_F^2 - 2\, k_t^\top S\, v_t$ 求关于 $S$ 的导数，并令其为 0：
+
+$$
+2\,(S - S_{t-1}) - 2\, k_t v_t^\top = 0 \quad\Longrightarrow\quad S = S_{t-1} + k_t v_t^\top.
+$$
+
+其余几行的推导完全一样，只是把锚点 $S_{t-1}$ 换成 $\alpha_t S_{t-1}$，或者把写入的目标 $v_t$ 换成误差 $\beta_t (v_t - S_{t-1}^\top k_t)$。
+:::
+
+这个框架还指出了继续改进的方向：换成非线性的模型、加入动量、对全部历史做回归等等（见 @yang2025gated 的相关工作部分）。代价是状态更新不再是线性的，没法再用下一篇要讲的方法精确地并行训练。
+
+### 实验：两种机制各管什么
+
+论文用 RULER [@hsieh2024ruler] 里的单针检索（S-NIAH）设计了一个案例分析：在一段长文本（干草堆）里藏一对 key-value（针），最后用 key 去问 value。三个变体分别考察不同的能力：
+
+- **S-NIAH-1**：背景是重复的合成文本，几乎没有信息量，针是一个数字。考的是**长期保持**：针会不会随着距离变远而丢失。
+- **S-NIAH-2**：背景换成真实的文章，信息量很大，针还是数字。考的是**记忆管理**：状态被大量无关内容塞满时，能不能把针留住。
+- **S-NIAH-3**：背景是真实的文章，针换成了 UUID（一长串随机字符）。考的是**精确记忆复杂内容**。
+
+论文比较了 1.3B 的 DeltaNet、Mamba2 和 Gated DeltaNet，在 1K 到 8K 的长度上测试（完整结果见 @yang2025gated 的 Table 2）。三组结果正好对应三个结论：
+
+- **衰减会伤害长期保持**（S-NIAH-1）：Mamba2 超过 2K 就大幅下降，背景再无用，门也在一点点衰减那根针。DeltaNet 没有衰减，重复的背景只会沿着它自己的 key 方向覆盖，碰不到针，几乎满分。Gated DeltaNet 介于两者之间：比 Mamba2 稳得多，但从 2K 开始都不如 DeltaNet，这是门带来的代价。
+- **没有清理就会冲突**（S-NIAH-2）：真实文章把状态塞满之后，DeltaNet 在 2K 的长度上准确率就掉到了一半以下。Mamba2 和 Gated DeltaNet 能用门把无关内容滤掉。
+- **delta rule 记得更准**（S-NIAH-3）：value 变复杂之后，Mamba2 很快掉下去，Gated DeltaNet 明显更好。
+
+在更常规的评测上（1.3B 参数、100B token），Gated DeltaNet 在常识推理和真实的回忆任务上都超过了 Mamba2 和 DeltaNet，不过比 Mamba2 只领先一点（见 @yang2025gated 的 Table 3、Table 4）。
+
+论文还试了混合结构：把 Gated DeltaNet 和滑动窗口注意力交替堆叠（只看最近 2K 个词的 softmax attention），或者再加上 Mamba2 层。其中最好的混合模型在回忆任务上甚至超过了纯 Transformer。这和第 1 篇开头提到的 Qwen3.5 是同一个思路：大部分层用便宜的 Gated DeltaNet 管理压缩的记忆，少数注意力层负责精确的查找。
+
+## 小结
+
+| | 遗忘由什么触发 | 遗忘的粒度 | 代表模型 |
+|---|---|---|---|
+| 固定衰减 | 时间 | 整个状态，固定比例 | RetNet |
+| 选择性衰减 | 时间，衰减率由输入决定 | 标量：整个状态 | Mamba2 |
+| | | 向量：每个 key 维度 | GLA |
+| delta rule | 内容：新 key 和旧记忆重合时 | 沿当前 key 的任意方向 | DeltaNet |
+| 两者结合 | 时间 + 内容 | 标量门整体清空，delta rule 定向改写 | Gated DeltaNet |
+
+: 两条路的对比 {#tbl-summary}
+
+回到开头的两个问题：
+
+- **旧信息删不掉**：遗忘门让旧信息随时间淡出，delta rule 让同一个 key 再次写入时变成更新，Gated DeltaNet 两者兼有。
+- **容量有限**：这一点并没有被解决。这些方法改变的是「容量满了之后留下什么」，而不是容量本身。状态到底该做多大、该把维度花在 key 上还是 value 上，我正在用 MQAR 做一些小实验，之后再分享。
+
+还剩下一个绕不开的问题：@tbl-transitions 里的 $A_t$ 越来越复杂，从单位阵变成了对角阵，又变成了依赖 key 的稠密矩阵。第 1 篇提到过，后来的工作是靠分块并行来高效训练 linear attention 的。现在每一步都要乘一个不同的 $A_t$，还能并行吗？这就是[下一篇](../attention-03/index.qmd)的主题：GLA 怎样处理按维度的衰减，DeltaNet 怎样借助 WY 表示和 UT 变换，把稠密的转移矩阵也变回矩阵乘法。
+
+## 参考文献
+
+::: {#refs}
+:::

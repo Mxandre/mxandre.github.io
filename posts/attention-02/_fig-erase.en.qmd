@@ -1,0 +1,51 @@
+```{=html}
+<svg viewBox="0 0 680 310" width="100%" role="img" aria-labelledby="fig-erase-title-en" style="display:block; max-width:680px; margin:0 auto;">
+<title id="fig-erase-title-en">Two ways to forget: GLA decays along coordinate axes, DeltaNet erases along the current key</title>
+<defs>
+<marker id="fe-arrow-en" viewBox="0 0 10 10" refX="8" refY="5" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" orient="auto-start-reverse"><path d="M2 1L8 5L2 9" fill="none" stroke="currentColor" stroke-opacity="0.45" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker>
+<marker id="fe-arrow-amber-en" viewBox="0 0 10 10" refX="8" refY="5" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" orient="auto-start-reverse"><path d="M2 1L8 5L2 9" fill="none" stroke="#EF9F27" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></marker>
+</defs>
+<g fill="currentColor" font-size="15" font-weight="bold" text-anchor="middle">
+<text x="170" y="24">GLA: α = (1, 0.1)</text>
+<text x="510" y="24">DeltaNet: β = 1, current key = (0.6, 0.8)</text>
+</g>
+<path d="M50 165H290M170 285V45" fill="none" stroke="currentColor" stroke-opacity="0.25" stroke-width="1"/>
+<path d="M390 165H630M510 285V45" fill="none" stroke="currentColor" stroke-opacity="0.25" stroke-width="1"/>
+<g stroke="currentColor" stroke-opacity="0.45" stroke-width="2" stroke-dasharray="5 4" fill="none">
+<line x1="170" y1="165" x2="268" y2="165" marker-end="url(#fe-arrow-en)"/>
+<line x1="170" y1="165" x2="170" y2="67" marker-end="url(#fe-arrow-en)"/>
+<line x1="170" y1="165" x2="239" y2="96" marker-end="url(#fe-arrow-en)"/>
+<line x1="510" y1="165" x2="569" y2="86" marker-end="url(#fe-arrow-en)"/>
+<line x1="510" y1="165" x2="608" y2="165" marker-end="url(#fe-arrow-en)"/>
+</g>
+<line x1="438" y1="261" x2="582" y2="69" stroke="#EF9F27" stroke-opacity="0.5" stroke-width="1.5" stroke-dasharray="2 4"/>
+<g stroke="#EF9F27" stroke-width="2.5" fill="none">
+<line x1="170" y1="165" x2="268" y2="165" marker-end="url(#fe-arrow-amber-en)"/>
+<line x1="170" y1="165" x2="170" y2="157" marker-end="url(#fe-arrow-amber-en)"/>
+<line x1="170" y1="165" x2="239" y2="159" marker-end="url(#fe-arrow-amber-en)"/>
+<line x1="510" y1="165" x2="588" y2="224" marker-end="url(#fe-arrow-amber-en)"/>
+<line x1="510" y1="165" x2="572" y2="212" marker-end="url(#fe-arrow-amber-en)"/>
+</g>
+<circle cx="510" cy="165" r="4" fill="#EF9F27"/>
+<g fill="currentColor" font-size="14">
+<text x="276" y="160">k₁</text>
+<text x="178" y="64">k₂</text>
+<text x="244" y="92">k₃</text>
+<text x="164" y="150" fill-opacity="0.75" text-anchor="end">k₂ down to 0.1</text>
+<text x="244" y="182" fill-opacity="0.75">k₃ squashed</text>
+<text x="560" y="80" text-anchor="end">a (along current key)</text>
+<text x="614" y="160">c</text>
+<text x="632" y="248" text-anchor="end">b (orthogonal)</text>
+<text x="520" y="152" fill-opacity="0.75">a erased to 0</text>
+<text x="575" y="205" fill-opacity="0.75">c partly removed</text>
+</g>
+<g font-size="13" fill="currentColor">
+<line x1="150" y1="298" x2="186" y2="298" stroke="currentColor" stroke-opacity="0.45" stroke-width="2" stroke-dasharray="5 4"/>
+<text x="194" y="302">before</text>
+<line x1="300" y1="298" x2="336" y2="298" stroke="#EF9F27" stroke-width="2.5"/>
+<text x="344" y="302">after</text>
+<line x1="450" y1="298" x2="486" y2="298" stroke="#EF9F27" stroke-opacity="0.5" stroke-width="1.5" stroke-dasharray="2 4"/>
+<text x="494" y="302">current key direction</text>
+</g>
+</svg>
+```

@@ -1,0 +1,591 @@
+---
+title: "让 Attention 更快（3）：门控和 Delta Rule 怎样并行训练"
+subtitle: "分块计算，以及 GLA 的二级分块、DeltaNet 的 WY 表示与 UT 变换"
+description: "第 2 篇介绍的遗忘门和 delta rule，让状态的更新规则越来越复杂。这一篇讲它们怎样仍然能用矩阵乘法分块并行地训练：分块计算的基本思路，GLA 怎样处理按维度的衰减，DeltaNet 怎样把稠密的转移矩阵变回矩阵乘法，以及这些算法在硬件上的代价。"
+date: "2026-11-25"
+categories: [attention, linear-attention, delta-rule]
+bibliography: references.bib
+---
+
+::: {.callout-note}
+English version: [Read in English](en.qmd)
+
+这是 Attention 系列的第 3 篇。[第 1 篇](../attention-01/index.qmd)介绍了 FlashAttention 和 Linear Attention，[第 2 篇](../attention-02/index.qmd)介绍了遗忘门和 delta rule 怎样改造 linear attention 的写入规则。这一篇回答第 2 篇留下的问题：写入规则变复杂之后，训练怎样还能并行、跑得快。
+
+如果你发现文中有错误或不准确的地方，欢迎在文末的评论区指出。
+:::
+
+::: {.callout-tip}
+## 阅读建议
+- 记号沿用第 2 篇：key、query、value 都是列向量，状态 $S$ 是 $d_k \times d_v$ 的矩阵，用 $q^\top S$ 读取。把一块里的 $C$ 个词按行堆起来，得到 $Q, K \in \mathbb{R}^{C \times d_k}$、$V \in \mathbb{R}^{C \times d_v}$。
+- $M$ 是 $C \times C$ 的因果掩码（下三角，包含对角线），$\odot$ 是逐元素相乘。
+- 例子都尽量用 1 到 2 维的小数字，可以手算验证。推导放在可折叠的框里，第一次读可以跳过。
+:::
+
+## 为什么要关心「怎么算」
+
+第 2 篇把各种模型统一成了 $S_t = A_t S_{t-1} + \text{（写入项）}$。按这个式子逐个词地递推，每一步只做一次 $d_k \times d_v$ 的更新，总计算量是 $O(L d^2)$，和序列长度成正比，看起来很理想。但在 GPU 上，这样算很慢：
+
+- **只能排队**：第 $t$ 步要等第 $t-1$ 步算完，$L$ 个词就要走 $L$ 步。
+- **用不上 tensor core**：每一步都是向量和矩阵之间的小运算，不是大的矩阵乘法。GLA 的论文提到，A100 上的半精度矩阵乘法，在 tensor core 上大约比在普通的 CUDA core 上快 16 倍 [@yang2024gated]。
+
+另一个极端是第 1 篇里的并行形式 $O = (QK^\top \odot M) V$：一次矩阵乘法就算完，但代价又回到了 $O(L^2 d)$。我们需要一个介于两者之间的算法。
+
+## 分块计算：在递推和并行之间折中
+
+### 先看没有衰减的情况
+
+把序列切成长度为 $C$ 的块，记 $S_{[n]}$ 为第 $n$ 块开始时的状态，也就是前面所有块写入的总和。块内第 $r$ 个词的输出可以拆成两部分：
+
+$$
+o_r = \underbrace{S_{[n]}^\top q_r}_{\text{读前面所有块}} + \underbrace{\sum_{i \le r} (q_r^\top k_i)\, v_i}_{\text{读本块里自己之前的词}} .
+$$
+
+写成矩阵，一整块的输出和下一块的初始状态分别是：
+
+$$
+O_{[n]} = Q\, S_{[n]} + (Q K^\top \odot M)\, V, \qquad
+S_{[n+1]} = S_{[n]} + K^\top V .
+$$ {#eq-chunk-la}
+
+两个式子全是矩阵乘法。块内的部分就是第 1 篇里的并行形式，只是规模从 $L \times L$ 缩小到了 $C \times C$；块和块之间只需要传递一个固定大小的状态 $S$（@fig-chunks）。
+
+::: {#fig-chunks}
+{{< include _fig-chunks.qmd >}}
+
+分块计算把注意力矩阵分成了三部分。橙色的对角块在块内用带掩码的矩阵乘法直接算；灰色的部分从来不显式地算出来，它们的贡献已经汇总在状态 $S$ 里，用 $Q S_{[n]}$ 一次读出。
+:::
+
+举个最小的例子：一共有 4 个 token，每个 token 的 query、key、value 都是标量（$d_k = d_v = 1$）。所有的 $q_t = k_t = 1$，四个 value 分别是 $v_1 = 1$、$v_2 = 2$、$v_3 = 3$、$v_4 = 4$，块长 $C = 2$。逐步递推时，状态就是 value 的累加，四个输出 $o_1, \dots, o_4$ 依次是前缀和 $1, 3, 6, 10$。分块计算：
+
+- **第 1 块**（$v_1, v_2$）：$S_{[1]} = 0$，块内的输出是 $\begin{bmatrix} 1 & 0 \\ 1 & 1 \end{bmatrix} \begin{bmatrix} v_1 \\ v_2 \end{bmatrix} = \begin{bmatrix} 1 \\ 3 \end{bmatrix}$，也就是 $o_1 = 1$、$o_2 = 3$。块结束后，$S_{[2]} = 0 + v_1 + v_2 = 3$。
+- **第 2 块**（$v_3, v_4$）：每个词都先读到前一块留下的 3，再加上块内的部分：$o_3 = 3 + v_3 = 6$，$o_4 = 3 + v_3 + v_4 = 10$。
+
+结果和递推完全一样。
+
+### 块该切多大
+
+块长 $C$ 是一个旋钮：$C = 1$ 就是逐步递推，$C = L$ 就是完全并行。计算量由两部分组成：
+
+- **块内**：每块要算 $QK^\top$ 和乘以 $V$，约 $2C^2 d$；一共 $L/C$ 块，合计 $2LCd$，随 $C$ 线性增长。
+- **块间**：每块要算 $Q S$ 和 $K^\top V$，约 $2Cd^2$；合计 $2Ld^2$，和 $C$ 无关。
+
+两部分在 $C = d$ 时相等。以 $L = 2048$、$d = 128$ 为例：
+
+| 块长 $C$ | 顺序步数 $L/C$ | 块内 | 块间 | 合计 |
+|---|---|---|---|---|
+| 1（逐步递推） | 2048 | 0.5M | 67.1M | 67.6M |
+| 16 | 128 | 8.4M | 67.1M | 75.5M |
+| 64 | 32 | 33.6M | 67.1M | 100.7M |
+| 128（$= d$） | 16 | 67.1M | 67.1M | 134.2M |
+| 256 | 8 | 134.2M | 67.1M | 201.3M |
+| 2048（完全并行） | 1 | 1073.7M | 0 | 1073.7M |
+
+: 块长对计算量的影响（$L = 2048$，$d = 128$，一个头） {#tbl-chunk-size}
+
+$C = 1$ 的计算量最少，却最慢：要排 2048 步队，而且每一步都是用不上 tensor core 的小运算。$C$ 太大，又会在被掩码遮住的那一半上浪费大量计算。实际中 $C$ 一般取 64 或 128 [@yang2024parallelizing]：计算量刚开始上升，矩阵乘法已经够大，顺序步数也已经很少。
+
+### 还要考虑数据搬运：FlashLinearAttention
+
+和第 1 篇的 FlashAttention [@dao2022flashattention] 一样，光算得少还不够，还要少搬数据。GLA 的论文给分块算法写了 I/O 感知的实现 FlashLinearAttention [@yang2024gated; @yang2024fla]，分两个版本：
+
+- **不存状态**：一个 kernel 从前往后扫过所有块，$S$ 一直留在片上的 SRAM 里，边扫边算输出。省显存，但序列维度上没有并行，只能靠 batch、头数和 $d_v$ 的分块来占满 GPU^[**$d_v$ 的分块**：把 $V$、状态 $S$ 和输出 $O$ 都按列切成几段，每段交给一个线程块。第 $j$ 列的更新 $S_{:,j} \leftarrow S_{:,j} + K^\top V_{:,j}$ 和输出 $O_{:,j} = Q S_{:,j} + (QK^\top \odot M) V_{:,j}$ 只用到 $V$ 的第 $j$ 列，所以各段在整条序列上完全独立，**彼此之间不需要任何通信**。这样能同时运行的线程块数是「batch × 头数 × $d_v$ 的段数」：比如 batch 为 1、4 个头、$d_v = 128$ 按每段 32 列切，就有 16 个线程块，而 H100 有 132 个 SM，仍然有很多空闲，这也是 batch 小时需要「存状态」版本的原因。代价是 $QK^\top \odot M$ 被所有段共用，每个线程块都要重新加载 $Q$、$K$ 再算一遍，所以段不能切得太细。key 维度的情况则因模型而异：GLA 也可以沿 $d_k$ 切块，状态的每一行各自演化，只是输出 $O = QS$ 要在 $d_k$ 上求和，各段的部分和最后还得加起来；DeltaNet 则不能沿 $d_k$ 切块，原因见后文「硬件上的代价」一节。]。
+- **存状态**：先顺序地算出每一块的初始状态 $S_{[n]}$，存进显存（HBM）；再让所有块同时去算各自的输出。多了一些读写，但序列维度上也能并行，适合 batch 小、序列长的训练。
+
+反向传播时，两个版本都选择重算状态，而不是把它们全部存下来，这和 FlashAttention 的重算思路是一样的。论文报告，作为单独的一层，它在 1K 这样的短序列上就已经比 FlashAttention-2 快。
+
+## 加上衰减：Mamba2 与 GLA 的分块
+
+### 标量衰减：衰减是一个 $C \times C$ 的矩阵
+
+先看 Mamba2 [@dao2024transformers] 这样的标量门：$S_t = \alpha_t S_{t-1} + k_t v_t^\top$。记 $\gamma_r = \alpha_1 \alpha_2 \cdots \alpha_r$ 为从块首到第 $r$ 个词的累积衰减（只在块内累乘）。第 $i$ 个词写入的内容，到第 $r$ 个词读取时衰减了 $\gamma_r / \gamma_i$。把这些比值排成一个矩阵：
+
+$$
+\Gamma_{ri} = \begin{cases} \gamma_r / \gamma_i, & i \le r \\ 0, & i > r \end{cases}
+$$
+
+它取代了原来的因果掩码 $M$。比如块内的 $\alpha = (0.5, 0.8, 0.9)$，则 $\gamma = (0.5, 0.4, 0.36)$，
+
+$$
+\Gamma = \begin{bmatrix} 1 & 0 & 0 \\ 0.8 & 1 & 0 \\ 0.72 & 0.9 & 1 \end{bmatrix}.
+$$
+
+分块的公式变成：
+
+$$
+O_{[n]} = (\gamma \odot Q)\, S_{[n]} + (Q K^\top \odot \Gamma)\, V, \qquad
+S_{[n+1]} = \gamma_C\, S_{[n]} + \big((\gamma_C / \gamma) \odot K\big)^\top V ,
+$$ {#eq-chunk-scalar}
+
+其中 $\gamma \odot Q$ 表示把 $Q$ 的第 $r$ 行乘以 $\gamma_r$。三种衰减各有含义：
+
+- $\gamma_r$：从块首衰减到第 $r$ 个词。旧状态 $S_{[n]}$ 被第 $r$ 个词读到时，已经衰减了这么多。
+- $\gamma_C / \gamma_i$：从第 $i$ 个词衰减到块末。第 $i$ 个词写入的内容，传到下一块之前要衰减这么多。
+- $\gamma_C$：整块的衰减，作用在传给下一块的旧状态上。
+
+### 怎样算 $\Gamma$ 才安全
+
+$QK^\top \odot \Gamma$ 里乘上了衰减，还能不能用 tensor core？一个自然的想法是把衰减拆到 $Q$ 和 $K$ 两边：$\Gamma_{ri} = \gamma_r \times (1/\gamma_i)$，于是
+
+$$
+Q K^\top \odot \Gamma = \big((\gamma \odot Q)(K / \gamma)^\top\big) \odot M ,
+$$
+
+衰减就跟着一次矩阵乘法一起乘进去了。问题出在除以 $\gamma_i$：$\gamma_i$ 是很多个小于 1 的数连乘，key 在块里越靠后，$\gamma_i$ 越小，$1/\gamma_i$ 就越大。比如每一步的 $\alpha = 0.1$：
+
+- 5 步之后，$1/\gamma = 10^5$，已经超过了 fp16 能表示的最大值（65504）；
+- 39 步之后，$1/\gamma = 10^{39}$，连 fp32 和 bf16 也表示不了（最大约 $3.4 \times 10^{38}$）。
+
+这会带来两个问题：
+
+- **中间结果溢出**：对掩码下方的有效位置（$i \le r$），最终的比值 $\gamma_r / \gamma_i$ 其实不超过 1，但拆开之后，$K / \gamma$ 里的数先溢出了，另一侧的 $\gamma \odot Q$ 则小到下溢成 0，结果算不准。
+- **被掩码遮住的位置变成 NaN**：矩阵乘法会把右上角（key 在 query 之后，$i > r$）也一起算出来。这些位置的比值 $\gamma_r / \gamma_i$ 是 1 除以一个很小的数，可能变成无穷大，再乘以掩码里的 0，就得到了 NaN。
+
+标量门的解决办法是**不拆**：先用 tensor core 算普通的 $QK^\top$，再单独构造 $\Gamma$，只在下三角里计算 $\Gamma_{ri} = \exp(\log \gamma_r - \log \gamma_i)$，指数部分不超过 0，不会溢出，右上角直接填 0；最后两者逐元素相乘。$\Gamma$ 只是一个 $C \times C$ 的矩阵，单独算一次的代价很小。块间的三种衰减（$\gamma_r$、$\gamma_C / \gamma_i$、$\gamma_C$）都不超过 1，可以直接乘。
+
+### 按维度的衰减：$\Gamma$ 变成了 $C \times C \times d$
+
+GLA 的门是按维度的，$A_t = \mathrm{diag}(\alpha_t)$，每个 key 维度有自己的累积衰减 $\gamma_{r,k}$。这时块内的注意力分数变成：
+
+$$
+P_{ri} = \sum_{k} q_{r,k}\, k_{i,k}\, \frac{\gamma_{r,k}}{\gamma_{i,k}} .
+$$
+
+衰减夹在点积的求和**里面**，每一对 $(r, i)$、每一个维度 $k$ 都有自己的系数，没法像标量门那样先算 $QK^\top$、再乘一个 $C \times C$ 的矩阵。
+
+标量门「不拆」的办法在这里行不通，唯一能用上矩阵乘法的办法，就是把衰减拆到两边：把 $Q$ 的每个元素乘以 $\gamma_{r,k}$，把 $K$ 的每个元素除以 $\gamma_{i,k}$，再做矩阵乘法 $(Q \odot B)(K / B)^\top$（$B$ 是把各个 $\gamma_r$ 按行堆起来的矩阵）。于是上一小节说的溢出问题又回来了，而且这次绕不开：块长取 64、某个维度的 $\alpha = 0.1$ 时，需要表示 $10^{64}$。
+
+### 二级分块：用参考点保证每个因子都不超过 1
+
+先想清楚溢出到底出现在什么情况下。拆开之后，第 $r$ 个 query 和第 $i$ 个 key 之间的衰减变成了两个因子的乘积。只要能找到一个**参考点** $b$，让 key 在它之前、query 在它之后（$i \le b \le r$），就可以这样拆：
+
+$$
+\frac{\gamma_r}{\gamma_i} = \underbrace{\frac{\gamma_r}{\gamma_b}}_{\text{从 } b \text{ 衰减到 } r} \times \underbrace{\frac{\gamma_b}{\gamma_i}}_{\text{从 } i \text{ 衰减到 } b} .
+$$
+
+两个因子都是一串小于 1 的数相乘，**都不超过 1**，不会溢出。所以问题不在于拆不拆，而在于能不能为一组 query 和 key 找到这样一个公共的参考点。分两种情况：
+
+- **所有 query 都在所有 key 之后**：取两组之间的分界处作为参考点，对每一对都成立。query 一侧乘「从分界处衰减到 $r$」，key 一侧乘「从 $i$ 衰减到分界处」，然后就可以放心地用半精度矩阵乘法。
+- **query 和 key 交错在一起**：有些 key 在某些 query 之后（也就是会被因果掩码遮住的那些位置），找不到一个对所有对都成立的参考点。强行拆开，就会出现 $1/\gamma$，回到上一小节的溢出问题。这时只能按上面的 $P_{ri}$ 公式逐对计算，在 log 空间里算衰减比值，用全精度。
+
+整个块显然属于第二种情况。GLA 的办法是在块里再切一层，分成更小的子块，让绝大多数 query 和 key 的组合落进第一种情况 [@yang2024gated]：
+
+- **不同子块之间**（query 所在的子块在 key 所在的子块之后）：属于第一种情况，用两个子块的分界处作参考点，交给 tensor core 做矩阵乘法。
+- **同一个子块之内**：属于第二种情况，逐对计算。这部分不是矩阵乘法，但子块很小，代价可以接受。
+
+比如块长 64、子块长 16 时，下三角里一共有 $64 \times 65 / 2 = 2080$ 对 query 和 key，其中只有落在 4 个对角子块里的 $4 \times 16 \times 17 / 2 = 544$ 对需要逐对计算，其余 1536 对都能用矩阵乘法。
+
+举个例子：块长 $C = 4$，分成两个长度为 2 的子块。key 是 2 维的，衰减率始终是 $\alpha = (0.5, 0.1)$，$q = k = (1, 1)$。于是 $P_{ri} = 0.5^{r-i} + 0.1^{r-i}$：
+
+$$
+P = \begin{bmatrix}
+2 & & & \\
+0.6 & 2 & & \\
+0.26 & 0.6 & 2 & \\
+0.126 & 0.26 & 0.6 & 2
+\end{bmatrix}.
+$$
+
+左下角那个 $2 \times 2$ 的子块（第 3、4 个 query，第 1、2 个 key）属于「不同子块之间」。取第 2 个词之后作为参考点：
+
+- query 一侧：第 3 个词乘以 $(0.5, 0.1)$，第 4 个词乘以 $(0.25, 0.01)$；
+- key 一侧：第 1 个词乘以 $(0.5, 0.1)$，第 2 个词乘以 $(1, 1)$。
+
+所有因子都不超过 1。写成矩阵形式，把第 2 个子块的 query 记作 $Q_{[2]}$、第 1 个子块的 key 记作 $K_{[1]}$，两侧的衰减因子分别按行堆成 $\Lambda^{q}_{[2]}$ 和 $\Lambda^{k}_{[1]}$：
+
+$$
+P_{[2][1]}
+= \big(Q_{[2]} \odot \Lambda^{q}_{[2]}\big)\big(K_{[1]} \odot \Lambda^{k}_{[1]}\big)^\top
+= \begin{bmatrix} 0.5 & 0.1 \\ 0.25 & 0.01 \end{bmatrix}
+  \begin{bmatrix} 0.5 & 1 \\ 0.1 & 1 \end{bmatrix}
+= \begin{bmatrix} 0.26 & 0.6 \\ 0.126 & 0.26 \end{bmatrix},
+$$
+
+其中 $Q_{[2]} = K_{[1]} = \begin{bmatrix} 1 & 1 \\ 1 & 1 \end{bmatrix}$，$\Lambda^{q}_{[2]} = \begin{bmatrix} 0.5 & 0.1 \\ 0.25 & 0.01 \end{bmatrix}$，$\Lambda^{k}_{[1]} = \begin{bmatrix} 0.5 & 0.1 \\ 1 & 1 \end{bmatrix}$。结果正好是 $P$ 左下角的那个子块，比如 $P_{41} = (0.25, 0.01) \cdot (0.5, 0.1) = 0.125 + 0.001 = 0.126$。
+
+整个 $P$ 按子块来看，就是：
+
+$$
+P = \begin{bmatrix} P_{[1][1]} & 0 \\ P_{[2][1]} & P_{[2][2]} \end{bmatrix}
+  = \begin{bmatrix}
+      \text{逐对计算} & 0 \\
+      \big(Q_{[2]} \odot \Lambda^{q}_{[2]}\big)\big(K_{[1]} \odot \Lambda^{k}_{[1]}\big)^\top & \text{逐对计算}
+    \end{bmatrix}.
+$$
+
+对角线上的子块在 log 空间里逐对计算，对角线下方的子块用一次矩阵乘法，右上方的子块被因果掩码遮住，直接是 0，不用算。
+
+子块更多的时候，query 所在的子块和 key 所在的子块中间可能还隔着别的子块。这时参考点仍然取 query 所在子块的起点，再把中间这几个子块的衰减也乘到 key 一侧，两侧的因子同样不超过 1。
+
+举个例子：把块长加到 $C = 6$，仍然每 2 个词一个子块，一共 3 个子块，衰减率和 $q$、$k$ 都和上面一样。看第 3 个子块的 query（第 5、6 个词）和第 1 个子块的 key（第 1、2 个词），中间隔着第 2 个子块（第 3、4 个词）。参考点取第 4 个词之后，也就是第 3 个子块的起点：
+
+- query 一侧：和刚才一样，是「从参考点衰减到 $r$」，第 5 个词乘以 $(0.5, 0.1)$，第 6 个词乘以 $(0.25, 0.01)$；
+- key 一侧：先衰减到第 1 个子块的末尾（和刚才的 $\Lambda^{k}_{[1]}$ 一样），再乘上整个第 2 个子块的衰减 $\gamma_{[2]} = \alpha^2 = (0.25, 0.01)$。
+
+写成矩阵形式：
+
+$$
+P_{[3][1]}
+= \big(Q_{[3]} \odot \Lambda^{q}_{[3]}\big)\big(K_{[1]} \odot \Lambda^{k}_{[1]} \odot \gamma_{[2]}\big)^\top
+= \begin{bmatrix} 0.5 & 0.1 \\ 0.25 & 0.01 \end{bmatrix}
+  \begin{bmatrix} 0.125 & 0.25 \\ 0.001 & 0.01 \end{bmatrix}
+= \begin{bmatrix} 0.0626 & 0.126 \\ 0.03126 & 0.0626 \end{bmatrix},
+$$
+
+其中 $\Lambda^{k}_{[1]} \odot \gamma_{[2]} = \begin{bmatrix} 0.5 & 0.1 \\ 1 & 1 \end{bmatrix} \odot \begin{bmatrix} 0.25 & 0.01 \end{bmatrix} = \begin{bmatrix} 0.125 & 0.001 \\ 0.25 & 0.01 \end{bmatrix}$（$\gamma_{[2]}$ 乘到每一行上）。验证一下：第 5 个 query 和第 1 个 key 相隔 4 步，$P_{51} = 0.5^4 + 0.1^4 = 0.0626$，和矩阵乘法的结果一致。
+
+三个子块时，整个 $P$ 的结构是：
+
+$$
+P = \begin{bmatrix}
+P_{[1][1]} & 0 & 0 \\
+P_{[2][1]} & P_{[2][2]} & 0 \\
+P_{[3][1]} & P_{[3][2]} & P_{[3][3]}
+\end{bmatrix},
+$$
+
+对角线上的 3 个子块逐对计算；下方的 3 个子块都用矩阵乘法，其中相邻的 $P_{[2][1]}$、$P_{[3][2]}$ 和上一个例子的算法一样，隔开的 $P_{[3][1]}$ 在 key 一侧多乘了中间子块的衰减 $\gamma_{[2]}$。
+
+块间的部分（@eq-chunk-scalar 里的 $\gamma$ 和 $\gamma_C / \gamma$）在 GLA 里也换成了按维度的版本，它们都以块首或块末为参考点，同样不超过 1^[GLA 的论文还推导出了门的梯度的闭式解：$\nabla_{\log b_t} = q_t \odot \nabla q_t - k_t \odot \nabla k_t$（$b_t$ 是累积衰减），所以反向传播时不需要保存每一步的状态，就能算出门的梯度。这里不展开。]。
+
+## 稠密的转移：DeltaNet 的分块
+
+### 难点：连乘不再是对角的
+
+DeltaNet 的转移矩阵是 $A_t = I - \beta_t k_t k_t^\top$。在一块里展开递推，第 $r$ 个词的输出是：
+
+$$
+o_r = \big(A_r \cdots A_1\, S_{[n]}\big)^\top q_r + \sum_{i \le r} \big(A_r \cdots A_{i+1}\, k_i\big)^\top q_r \cdot \beta_i v_i .
+$$
+
+衰减的位置上，现在是一串 $d_k \times d_k$ 的矩阵连乘。它是稠密的，没法像 GLA 那样逐元素地拆到 $q$ 和 $k$ 两边。比如 $k_1 = (1, 0)$、$k_2 = (0.6, 0.8)$、$\beta = 0.5$：
+
+$$
+A_2 A_1 = \begin{bmatrix} 0.82 & -0.24 \\ -0.24 & 0.68 \end{bmatrix} \begin{bmatrix} 0.5 & 0 \\ 0 & 1 \end{bmatrix} = \begin{bmatrix} 0.41 & -0.24 \\ -0.12 & 0.68 \end{bmatrix}.
+$$
+
+硬算这些连乘，要么每次做一个 $O(d_k^3)$ 的稠密矩阵乘法，要么按顺序一步步更新，又回到了递推。
+
+### 换一种写法：只看每一步实际写入了什么
+
+第 2 篇说过，delta rule 每一步写入的是新旧值的差：
+
+$$
+S_t = S_{t-1} + k_t\, d_t^\top, \qquad d_t = \beta_t \big(v_t - S_{t-1}^\top k_t\big) .
+$$
+
+不展开括号，把 $d_t$ 当成一个新的未知量。这样整块就变成了：
+
+$$
+S_r = S_{[n]} + \sum_{i \le r} k_i\, d_i^\top .
+$$
+
+**这和没有衰减的 linear attention 一模一样，只是 value 换成了 $d$。** 所以只要求出整块的 $D$（把 $d_i$ 按行堆起来），就可以直接套用 @eq-chunk-la^[这里的推导方式和原论文 @yang2024parallelizing 不同，两种推导的对照见后文「对照：论文里的写法」，感兴趣也可以阅读原论文。]：
+
+$$
+O_{[n]} = Q\, S_{[n]} + (Q K^\top \odot M)\, D, \qquad
+S_{[n+1]} = S_{[n]} + K^\top D .
+$$ {#eq-chunk-delta}
+
+### 剩下的问题：$d_t$ 之间的依赖
+
+$d_t$ 里有 $S_{t-1}$，还是要按顺序算。把上面的累加式代进去：
+
+$$
+d_t = \beta_t \Big(v_t - S_{[n]}^\top k_t - \sum_{i < t} (k_t^\top k_i)\, d_i\Big) .
+$$
+
+注意，$d_t$ 对前面各个 $d_i$ 的依赖，只通过**标量** $k_t^\top k_i$ 体现。原来是 $d_k \times d_k$ 的稠密矩阵连乘，现在变成了块内 key 两两之间的点积，一共只有 $C \times C$ 个数。把整块的方程写成矩阵形式：
+
+$$
+\big(I + \mathrm{tril}(\mathrm{diag}(\beta)\, K K^\top, -1)\big)\, D = \mathrm{diag}(\beta)\,(V - K S_{[n]}) ,
+$$ {#eq-triangular}
+
+其中 $\mathrm{tril}(\cdot, -1)$ 表示只保留严格下三角的部分。左边的矩阵记作 $\mathbf{L}$，它是一个**对角线全为 1 的下三角矩阵**。
+
+### UT 变换：一次解出整块的 $D$
+
+$\mathbf{L}$ 的行列式是对角线元素的乘积，也就是 1，所以对任意的 $\beta$ 和 $k$ 都可逆。记 $T = \mathbf{L}^{-1} \mathrm{diag}(\beta)$，则：
+
+$$
+D = \underbrace{T\, V}_{U} - \underbrace{T\, K}_{W}\, S_{[n]} = U - W S_{[n]} .
+$$ {#eq-ut}
+
+这一步叫 **UT 变换** [@joffrain2006accumulating; @yang2024parallelizing]：把逐个向量的递推，换成先构造一个 $C \times C$ 的三角矩阵 $T$，再做两次矩阵乘法。下三角矩阵的逆可以用前向代入（也就是高斯消元）求出；$T$ 只和本块的 key 以及 $\beta$ 有关，和 $d_v$ 无关，代价很小。
+
+关键在于：**$U$ 和 $W$ 都不依赖 $S_{[n]}$**。于是整个算法分成三步：
+
+1. **所有块同时算**：$\mathbf{L}$、$T$、$U = TV$、$W = TK$，以及 $QK^\top \odot M$。
+2. **按块顺序算**：$D = U - W S_{[n]}$，$S_{[n+1]} = S_{[n]} + K^\top D$。每一步都是矩阵乘法，一共 $L/C$ 步。
+3. **所有块同时算**：$O_{[n]} = Q S_{[n]} + (QK^\top \odot M) D$。
+
+用一个块长为 2 的例子验证。$d_v = 1$，块的初始状态 $S_{[n]} = (1, 1)^\top$，$k_1 = (1, 0)$、$k_2 = (0.6, 0.8)$，$\beta = 0.5$，$v = (2, 1)$，$q_1 = q_2 = (1, 1)$：
+
+$$
+\mathbf{L} = \begin{bmatrix} 1 & 0 \\ 0.3 & 1 \end{bmatrix}, \quad
+T = \begin{bmatrix} 0.5 & 0 \\ -0.15 & 0.5 \end{bmatrix}, \quad
+U = \begin{bmatrix} 1 \\ 0.2 \end{bmatrix}, \quad
+W S_{[n]} = \begin{bmatrix} 0.5 \\ 0.55 \end{bmatrix}, \quad
+D = \begin{bmatrix} 0.5 \\ -0.35 \end{bmatrix}.
+$$
+
+其中 $\mathbf{L}_{21} = \beta_2 (k_2^\top k_1) = 0.5 \times 0.6 = 0.3$。代入 @eq-chunk-delta，得到 $O = (2.5, 2.01)$，$S_{[n+1]} = (1.29, 0.72)^\top$。
+
+作为对照，按 delta rule 逐个词地递推一遍：
+
+- **第 1 个词**：读出旧值 $k_1^\top S_{[n]} = 1$，修正量 $d_1 = 0.5 \times (2 - 1) = 0.5$，状态变成 $S_1 = (1, 1) + (1, 0) \times 0.5 = (1.5, 1)$，输出 $o_1 = q_1^\top S_1 = 2.5$；
+- **第 2 个词**：读出旧值 $k_2^\top S_1 = 0.6 \times 1.5 + 0.8 \times 1 = 1.7$，修正量 $d_2 = 0.5 \times (1 - 1.7) = -0.35$，状态变成 $S_2 = (1.5, 1) + (0.6, 0.8) \times (-0.35) = (1.29, 0.72)$，输出 $o_2 = 1.29 + 0.72 = 2.01$。
+
+输出和末状态都和分块计算的结果一致，而且递推过程中的修正量 $(d_1, d_2) = (0.5, -0.35)$ 正是 UT 变换解出来的 $D$：UT 变换做的事情，就是把这两步递推一次性地解出来。
+
+::: {.callout-note collapse="true"}
+## 推导：从级数的角度理解 $\mathbf{L}^{-1}$
+这个形式其实就是把标量的「$1/(1+x)$ 展开」搬到矩阵上，再加上严格下三角矩阵的一个性质。
+
+**第 1 步：标量版本。** 当 $|x| < 1$ 时，
+
+$$
+\frac{1}{1 + x} = 1 - x + x^2 - x^3 + \cdots
+$$
+
+我们这里给出一个小的性质： $(1 + x)(1 - x + x^2) = 1 - x^3$。
+
+**第 2 步：搬到矩阵上。** 把 $\mathbf{L}$ 写成 $I + N$，$N$ 是 $\mathbf{L}$ 对角线以下的部分。类比上面的展开，同样乘回去：
+
+$$
+(I + N)(I - N + N^2) = I - N + N^2 + N - N^2 + N^3 = I + N^3 .
+$$
+
+中间的项两两抵消，只剩 $I + N^3$。所以**只要 $N^3 = 0$，$I - N + N^2$ 就恰好是 $\mathbf{L}$ 的逆**。标量版本要无穷多项、而且只是近似；这里如果 $N$ 的某次幂变成 0，级数就在有限项处截断，而且是精确的。
+
+**第 3 步：为什么 $N$ 的高次幂会变成 0。** $N$ 是严格下三角矩阵（对角线及以上全是 0）。以 $3 \times 3$ 为例：
+
+$$
+N = \begin{bmatrix} 0 & 0 & 0 \\ a & 0 & 0 \\ b & c & 0 \end{bmatrix}, \qquad
+N^2 = \begin{bmatrix} 0 & 0 & 0 \\ 0 & 0 & 0 \\ ca & 0 & 0 \end{bmatrix}, \qquad
+N^3 = 0 .
+$$
+
+每乘一次 $N$，非零元素就往左下角挪一条对角线，$3 \times 3$ 的矩阵只有两条可挪，所以 $N^3 = 0$。一般地，$C \times C$ 的严格下三角矩阵满足 $N^C = 0$（这种矩阵叫幂零矩阵），于是
+
+$$
+\mathbf{L}^{-1} = I - N + N^2 - N^3 + \cdots \pm N^{C-1} .
+$$
+
+**第 4 步：用数验证。** 取 $a = 0.3$、$b = 0.2$、$c = 0.5$：
+
+$$
+\mathbf{L} = \begin{bmatrix} 1 & 0 & 0 \\ 0.3 & 1 & 0 \\ 0.2 & 0.5 & 1 \end{bmatrix}, \qquad
+\mathbf{L}^{-1} = I - N + N^2 = \begin{bmatrix} 1 & 0 & 0 \\ -0.3 & 1 & 0 \\ -0.2 + 0.5 \times 0.3 & -0.5 & 1 \end{bmatrix}
+= \begin{bmatrix} 1 & 0 & 0 \\ -0.3 & 1 & 0 \\ -0.05 & -0.5 & 1 \end{bmatrix}.
+$$
+
+乘回去检查第 3 行：$(0.2, 0.5, 1) \cdot (1, -0.3, -0.05) = 0.2 - 0.15 - 0.05 = 0$，$(0.2, 0.5, 1) \cdot (0, 1, -0.5) = 0.5 - 0.5 = 0$，$(0.2, 0.5, 1) \cdot (0, 0, 1) = 1$，正好是单位阵的第 3 行。
+
+**这个形式的含义：按路径求和。** 看左下角的 $-0.2 + 0.5 \times 0.3$，它由两项组成：
+
+- $-b = -0.2$：第 3 个修正量 $d_3$ **直接**依赖第 1 个，对应 $N$ 那一项，是从 3 一步走到 1；
+- $+ca = 0.15$：$d_3$ 依赖 $d_2$，而 $d_2$ 又依赖 $d_1$，对应 $N^2$ 那一项，是 3 → 2 → 1，中间经过一站。
+
+所以 $(N^m)_{ti}$ 收集的是从 $t$ 走 $m$ 步到 $i$ 的所有路径，每条边的权重是 $\beta (k^\top k)$；$\mathbf{L}^{-1}$ 把所有长度的路径加在一起，正负号交替。原来藏在稠密矩阵连乘里的相互作用，就被拆成了这些按路径求和的标量。
+
+这个级数只是用来**理解** $\mathbf{L}^{-1}$ 长什么样。实际计算时用的是前向代入（也就是高斯消元）：先求 $d_1$，代入求 $d_2$，再求 $d_3$，结果完全一样。
+:::
+
+### 稠密的连乘去哪了：WY 表示
+
+前面说过，难点是块内那串稠密的连乘 $A_C \cdots A_1$。可是 UT 变换的推导里，一次也没有显式地算过它。它去哪了？
+
+**从分块公式里把它找出来。** 把 $D = U - W S_{[n]}$ 代入状态的更新：
+
+$$
+S_{[n+1]} = S_{[n]} + K^\top D = S_{[n]} + K^\top (U - W S_{[n]}) = \big(I - K^\top W\big)\, S_{[n]} + K^\top U .
+$$
+
+另一方面，把递推逐步展开，旧状态 $S_{[n]}$ 在整块里经历的正是 $A_C \cdots A_1$，即 $S_{[n+1]} = (A_C \cdots A_1)\, S_{[n]} + \text{（块内新写入的部分）}$。两种写法对任意的 $S_{[n]}$ 都相等，所以：
+
+$$
+A_C \cdots A_1 = I - K^\top W .
+$$
+
+连乘就藏在 $W$ 里：一个 $d_k \times d_k$ 的稠密矩阵，被表示成了单位阵减去 $C$ 个外积 $k_i w_i^\top$。
+
+**为什么连乘一定能写成这个样子？** 把两个转移矩阵乘开来看：
+
+$$
+\begin{aligned}
+A_2 A_1 &= (I - \beta_2 k_2 k_2^\top)(I - \beta_1 k_1 k_1^\top) \\
+&= I - \beta_1 k_1 k_1^\top - \beta_2 k_2 k_2^\top + \beta_2 \beta_1\, k_2 (k_2^\top k_1)\, k_1^\top .
+\end{aligned}
+$$
+
+最后一项是交叉项，但中间的 $k_2^\top k_1$ 是一个标量，所以它仍然是一个「以 $k_2$ 打头」的外积。按左边的向量把各项归类：
+
+$$
+A_2 A_1 = I - k_1 \underbrace{\big(\beta_1 k_1\big)^\top}_{w_1^\top} - k_2 \underbrace{\big(\beta_2 k_2 - \beta_2 (k_2^\top k_1)\, \beta_1 k_1\big)^\top}_{w_2^\top}
+= I - k_1 w_1^\top - k_2 w_2^\top .
+$$
+
+再乘一个 $A_3$，又会多出 $k_3$ 打头的项，以及 $k_3$ 和前面各项的交叉项；交叉项中间夹的都是 key 之间的点积，同样是标量，可以并进 $k_3$ 那一项。所以不管乘多少个，结果都是「单位阵减去若干个以 key 打头的外积」，一共 $C$ 项。
+
+按同样的方式归类下去，可以得到 $w$ 的一般递推。把它和前面 $d$ 的递推放在一起比较：
+
+$$
+\begin{aligned}
+d_t &= \beta_t \Big(\big(v_t - S_{[n]}^\top k_t\big) - \sum_{i<t} (k_t^\top k_i)\, d_i\Big), \\
+w_t &= \beta_t \Big(\quad k_t \quad - \sum_{i<t} (k_t^\top k_i)\, w_i\Big).
+\end{aligned}
+$$
+
+两者的结构一模一样：都是「$\beta_t$ 乘以（自己的目标，减去前面各项按 $k_t^\top k_i$ 加权的和）」，系数完全相同，只是目标不同。$d$ 的目标是 $v_t - S_{[n]}^\top k_t$，$w$ 的目标是 $k_t$。所以它们满足同一个三角方程，只是右边不同：
+
+$$
+\mathbf{L}\, D = \mathrm{diag}(\beta)\,(V - K S_{[n]}), \qquad
+\mathbf{L}\, W = \mathrm{diag}(\beta)\, K .
+$$
+
+后一个方程的解是 $W = \mathbf{L}^{-1} \mathrm{diag}(\beta) K = T K$，正是 UT 变换里定义的 $W$。
+
+
+这种写法就是数值线性代数里处理 Householder 矩阵连乘的 **WY 表示** [@bischof1987wy]，$I - \beta k k^\top$ 正是一种广义的 Householder 矩阵。换一个角度理解：每个 $A_t$ 只修改沿 $k_t$ 方向的分量，所以连乘带来的变化，始终落在本块的 key 张成的子空间里，用 $C$ 个以 key 为方向的外积就能表示。
+
+::: {.callout-note collapse="true"}
+## 对照：论文里的写法
+@yang2024parallelizing 用的是列约定（状态是 $d_v \times d_k$），而且先把状态拆成「旧状态经过连乘」和「块内新写入」两部分，分别推出 $w$ 和 $u$ 的递推，再用归纳法证明 WY 表示。两条路线的结果一致：
+
+- 论文里的 $u$，是 $d$ 在 $S_{[n]} = 0$（只有新写入）时的值；
+- 论文里的 $w$，满足 $d = -w\, S_{[n]}$（没有新写入，只有旧状态被擦除）；
+- 方程是线性的，所以 $d = u - w S_{[n]}$。论文的式 (8)–(9) 里的 $U - W S^\top$，就是这里的 $D$。
+
+论文附录里的伪代码用的是本文的行约定，和上面的三步完全对应。
+:::
+
+### 完全并行的形式
+
+如果整条序列只当成一块（$C = L$，初始状态为 0），就有 $D = TV$，于是 $O = (QK^\top \odot M)\, T\, V$。$\mathcal{A} = (QK^\top \odot M)\, T$ 就是 DeltaNet 等价的「注意力矩阵」，它的元素是 $\mathcal{A}_{ij} = \beta_j\, k_j^\top (A_{j+1}^\top \cdots A_i^\top)\, q_i$（$j \le i$，$A_t$ 是转移矩阵）^[@yang2024parallelizing 的正文里，这个元素公式漏掉了 $\beta_j$；矩阵形式 $(QK^\top \odot M)\,T$ 是对的，$\beta$ 已经包含在 $T$ 里。]。但计算 $T$ 需要对 $L \times L$ 的矩阵求逆，代价是 $O(L^3)$，所以训练时不用这种形式。
+
+## 门控版：Gated DeltaNet 的分块
+
+Gated DeltaNet 的转移是 $\alpha_t (I - \beta_t k_t k_t^\top)$。因为 $\alpha_t$ 是标量，可以和任何矩阵交换顺序，所以连乘能拆成「标量衰减的连乘」乘以「Householder 矩阵的连乘」。只要在 DeltaNet 的推导里，把标量门那一节的 $\gamma$ 和 $\Gamma$ 补进去：
+
+$$
+\begin{aligned}
+\mathbf{L} &= I + \mathrm{tril}\big(\mathrm{diag}(\beta)\,(\Gamma \odot K K^\top), -1\big), \qquad T = \mathbf{L}^{-1}\mathrm{diag}(\beta), \\
+U &= T V, \qquad W = T\,(\gamma \odot K), \qquad D = U - W S_{[n]}, \\
+O_{[n]} &= (\gamma \odot Q)\, S_{[n]} + (Q K^\top \odot \Gamma)\, D, \\
+S_{[n+1]} &= \gamma_C\, S_{[n]} + \big((\gamma_C / \gamma) \odot K\big)^\top D .
+\end{aligned}
+$$ {#eq-chunk-gdn}
+
+每个衰减都按「从写入的位置走到使用的位置」来乘：旧状态读给第 $r$ 个词，乘 $\gamma_r$；第 $i$ 个词的修正量被第 $r$ 个词读到，乘 $\gamma_r / \gamma_i$；传到块末，乘 $\gamma_C / \gamma_i$。
+
+@yang2025gated 的 §3.3 给出了同样的算法，但印刷版输出公式里的掩码写成了 $M$，应该是 $\Gamma$（我用数值验证过，用 $M$ 的结果是错的）。另外，论文用不带门的 $T$ 来算 $W$，再乘上衰减；其实像上面这样用同一个带门的 $T$，就能同时得到 $U$ 和 $W$。
+
+**为什么用标量门？** 如果换成 GLA 那样按维度的门，$\Gamma$ 就会变成 $C \times C \times d$，而且要同时出现在 $KK^\top$（构造 $\mathbf{L}$）和 $QK^\top$（计算输出）两处。GLA 的精度问题会出现两次，算法也会复杂得多。所以并不是不能用按维度的门，而是代价更高：把按维度的门和 delta rule 结合起来，是后来 KDA 等工作的方向。
+
+::: {.callout-tip collapse="true"}
+## 代码：分块的 Gated DeltaNet，和逐步递推对比
+下面用 PyTorch 实现 @eq-chunk-gdn，块长取 16。序列长度故意取 100，最后一块不满 16。
+
+```python
+import torch
+torch.set_default_dtype(torch.float64)
+
+def recurrent_gdn(q, k, v, alpha, beta):
+    """逐个词递推：S_t = α_t (I − β_t k_t k_tᵀ) S_{t−1} + β_t k_t v_tᵀ"""
+    S = torch.zeros(k.shape[1], v.shape[1])
+    out = []
+    for t in range(k.shape[0]):
+        S = alpha[t] * S
+        S = S + beta[t] * torch.outer(k[t], v[t] - k[t] @ S)
+        out.append(q[t] @ S)
+    return torch.stack(out)
+
+def chunk_gdn(q, k, v, alpha, beta, C=16):
+    """分块计算：块内用 UT 变换和矩阵乘法，块间只传递状态 S"""
+    S = torch.zeros(k.shape[1], v.shape[1])
+    out = []
+    for s in range(0, k.shape[0], C):
+        Q, K, V = q[s:s+C], k[s:s+C], v[s:s+C]
+        a, b = alpha[s:s+C], beta[s:s+C]
+        g = torch.cumsum(torch.log(a), 0)                     # 块内累积衰减的 log：log γ_r
+        Gam = torch.exp(g[:, None] - g[None, :]).tril()       # Γ_ri = γ_r / γ_i（i ≤ r）
+        L = torch.eye(len(a)) + (b[:, None] * Gam * (K @ K.T)).tril(-1)
+        T = torch.linalg.solve_triangular(L, torch.diag(b), upper=False)  # T = L⁻¹ diag(β)
+        U = T @ V
+        W = T @ (torch.exp(g)[:, None] * K)
+        D = U - W @ S                                         # 每一步真正写入的修正量
+        out.append((torch.exp(g)[:, None] * Q) @ S + ((Q @ K.T) * Gam) @ D)
+        S = torch.exp(g[-1]) * S + (torch.exp(g[-1] - g)[:, None] * K).T @ D
+    return torch.cat(out)
+
+torch.manual_seed(0)
+L, dk, dv = 100, 8, 4
+q, k, v = torch.randn(L, dk), torch.randn(L, dk), torch.randn(L, dv)
+k = k / k.norm(dim=-1, keepdim=True)                          # key 做 L2 归一化
+alpha = torch.rand(L) * 0.5 + 0.5                             # 遗忘门 ∈ (0.5, 1)
+beta = torch.rand(L)                                          # 写入强度 ∈ (0, 1)
+print((chunk_gdn(q, k, v, alpha, beta) - recurrent_gdn(q, k, v, alpha, beta)).abs().max())   # ~1e-15
+ones = torch.ones(L)                                          # α = 1：退化成 DeltaNet
+print((chunk_gdn(q, k, v, ones, beta) - recurrent_gdn(q, k, v, ones, beta)).abs().max())     # ~1e-15
+```
+
+这只是为了说明算法的参考实现。实际的 kernel 还要考虑分块加载、精度和反向传播，fla 库里有完整的实现 [@yang2024fla]。
+:::
+
+## 硬件上的代价：key 维度不能切块
+
+算法解决了「能不能写成矩阵乘法」的问题，但 DeltaNet 在硬件上还有一个 GLA 没有的限制。
+
+GLA 的状态更新是逐元素的，状态的每一行（每个 key 维度）各自演化，互不依赖。所以 kernel 可以把 $d_k$ 切成好几段，分给不同的线程块，每个头的 key 维度可以做得很大（GLA 每个头用了 256 维）。
+
+DeltaNet 不行。每一块都要算 $W S_{[n]}$，也就是读旧值，这需要对**整个** key 维度求和，而且结果马上又要用来更新状态。读和写在每一块都交替一次，如果把 $d_k$ 分给多个线程块，它们每一步都要互相同步。所以实际的 kernel 让一个线程块负责完整的 key 维度。这和 FlashAttention 必须拿到完整的 $q^\top k$ 才能做 exp，是类似的处境 [@yang2024parallelizing]。截至 2026 年 11 月，fla 的实现把整个 key 维度放在一个线程块的寄存器里，最多支持 256 维。
+
+把两个维度放在一起比较（$d_v$ 的分块见前文「数据搬运」一节的脚注）：
+
+| | 沿 $d_v$ 切块 | 沿 $d_k$ 切块 |
+|---|---|---|
+| GLA | 可以，各段完全独立，不需要通信 | 可以：扫描过程中各段互不依赖，只有输出 $O = QS$ 需要在最后把各段的部分和加起来 |
+| DeltaNet / Gated DeltaNet | 可以，各段完全独立，不需要通信 | 不行：每一块都要先对整个 key 维度求和（读旧值），再用结果更新状态，各段每一步都要同步 |
+
+: 两种模型在两个维度上能否切块 {#tbl-tiling}
+
+区别的根源在于状态更新有没有「读」：GLA 的更新只有逐元素的衰减和写入，状态的每一个元素只依赖它自己；DeltaNet 每一步都要先读出旧值，读出这个操作把 key 维度上的所有元素耦合在了一起。value 维度则在两种模型里都是独立的，所以沿 $d_v$ 切块始终是安全的。
+
+这带来两个后果：
+
+- **更慢**：DeltaNet 的训练速度比 GLA 慢一些 [@yang2024parallelizing]；Gated DeltaNet 和 DeltaNet 的吞吐基本相同，都比 Mamba2 略慢 [@yang2025gated]。
+- **状态更小**：head 维度越大越占片上存储、越慢，实验里一般取 128。@yang2025gated 的消融认为 128 是效果和效率之间的折中。状态小了，回忆能力也会受影响：第 2 篇里提到，1.3B 的 DeltaNet 在回忆任务上不如 GLA，@yang2024parallelizing 就把它归因于状态更小。
+
+@yang2024parallelizing 提出的一个改进方向，是让转移矩阵变成块对角的：key 维度只在每 128 维的块内耦合，每块都能放进片上存储，而总的 head 维度可以做得更大。我还没有找到这个想法被研究出来的论文，如果有感兴趣的伙伴可以研究看看可以怎么实现。值得一提的是，现在常用的多头 DeltaNet 本身就是块对角的一种特例：每个头的 key 只在自己那一段维度里，只是 value 也跟着切开了；而一般线性 RNN 里块对角的转移矩阵，已经有工作研究过，比如 BD-LRU [@dubinin2026improved]。
+
+
+## 小结
+
+| 模型 | 转移 $A_t$ | 块内的处理方式 | 需要注意的地方 |
+|---|---|---|---|
+| Linear Attention | $I$ | 带掩码的矩阵乘法 | — |
+| Mamba2 | $\alpha_t I$ | 衰减是 $C \times C$ 的矩阵 $\Gamma$ | 在 log 空间里算 $\Gamma$ |
+| GLA | $\mathrm{diag}(\alpha_t)$ | 衰减拆到 $q$、$k$ 两边 | 二级分块，避免溢出 |
+| DeltaNet | $I - \beta_t k_t k_t^\top$ | UT 变换：解一个 $C \times C$ 的三角方程 | key 维度不能切块 |
+| Gated DeltaNet | $\alpha_t (I - \beta_t k_t k_t^\top)$ | UT 变换 + $\Gamma$ | 门取标量；按维度的门需要复杂得多的算法 |
+
+: 各种模型的分块算法 {#tbl-chunk-summary}
+
+这些算法的思路是一样的：**想办法把块内的依赖关系压缩成 $C \times C$ 的小矩阵**（标量衰减的 $\Gamma$、DeltaNet 的 $T$），其余的计算就都是矩阵乘法，可以交给 tensor core。压缩不了的部分，比如 GLA 按维度的衰减，就要靠二级分块这样的技巧来处理精度问题。而转移矩阵越复杂，在硬件上要付出的代价也越大，比如 DeltaNet 的 key 维度不能切块。
+
+::: {.callout-note collapse="true"}
+## 附：读论文时发现的几处笔误
+下面是我读论文时发现、并用数值验证过的几处问题，供对照原文时参考：
+
+- **GLA**（arXiv v6）§2.2：$K_{[i]}^\top V_{[i]}$ 的复杂度写成了 $O(C^2 d)$，应为 $O(C d^2)$；最终的总复杂度 $O(LCd + Ld^2)$ 是对的。
+- **GLA** 附录：$\nabla_{\log b_t}$ 的公式开头写成了 $k_t \odot \nabla k_t - q_t \odot \nabla q_t$，符号反了；同一节推导的结尾和正文都是 $q_t \odot \nabla q_t - k_t \odot \nabla k_t$。
+- **GLA** 附录 Listing 1：第一个循环里的下标 `a[i]`、`B[i]` 应为 `a[i*C+j]`、`B[i*C+j]`。
+- **DeltaNet**（@yang2024parallelizing，arXiv v6）§3.2：完全并行形式的元素公式漏掉了 $\beta_j$。
+- **Gated DeltaNet**（@yang2025gated，arXiv v3）§3.3：输出公式里的掩码 $M$ 应为 $\Gamma$。
+:::
+
+## 参考文献
+
+::: {#refs}
+:::

@@ -1,0 +1,484 @@
+---
+title: "Making Attention Faster (2): How Linear Attention Manages Its Memory"
+subtitle: "When the state only ever grows: forget by time, or overwrite by content"
+description: "Linear attention squeezes the whole history into a fixed-size state and only ever adds to it. This post covers two ways to fix that: forget gates let old information fade over time, and the delta rule precisely overwrites old information by content. Finally, Gated DeltaNet combines the two."
+date: "2026-11-25"
+categories: [attention, linear-attention, delta-rule]
+bibliography: references.bib
+lang: en
+toc-title: "Contents"
+comments:
+  giscus:
+    repo: Mxandre/mxandre.github.io
+    language: en
+---
+
+::: {.callout-note}
+中文版：[阅读中文版](index.qmd)
+
+This is Part 2 of the attention series. [Part 1](../attention-01/en.qmd) introduced FlashAttention and linear attention and ended with an open problem: linear attention's state only accumulates, so its memory is limited. This post is about how later models reshape the *write rule*. These changes make training more complicated; [Part 3](../attention-03/en.qmd) explains how they can still be trained in parallel and fast.
+
+If you find anything wrong or inaccurate, please point it out in the comments at the end.
+:::
+
+::: {.callout-tip}
+## How to read this post
+- The notation follows Part 1: keys, queries and values are column vectors, the state $S = \sum_i k_i v_i^\top$ is a $d_k \times d_v$ matrix, and it is read with $q^\top S$. For brevity, the feature map $\phi$ is omitted (think of it as absorbed into $k$ and $q$), and so is the denominator.
+- The examples reuse the setting of Part 1's "limited memory" section: 2-dimensional keys and one-hot values.
+- Derivations are in collapsible boxes and can be skipped on a first read.
+:::
+
+## Recap: a memory that only grows
+
+Part 1 viewed linear attention's state $S$ as a memory: for every token we do $S \mathrel{+}= k\, v^\top$, storing the value under its key, and we read it with $q^\top S$. This memory has two problems.
+
+**First, limited capacity.** $d$-dimensional keys can keep at most $d$ pieces of information from interfering. In Part 1's example, three keys were stored in 2 dimensions: $k_1 = (1, 0)$, $k_2 = (0, 1)$ and the diagonal $k_3 = (0.707, 0.707)$. Reading with $k_1$ returns $v_1 + 0.707\, v_3$: crosstalk.
+
+**Second, old information can be neither deleted nor changed.** The state only accumulates. Suppose the same key maps to two values over time: first $k_1 \to v_1$ is stored, and later the content under this key changes to $v_3$. Linear attention simply adds the two writes:
+
+$$
+S = k_1 v_1^\top + k_1 v_3^\top, \qquad k_1^\top S = v_1 + v_3 = (1, 0, 1).
+$$
+
+What comes out is a half-and-half mix of the old and new values, and the model can't tell which one is current. The longer the context, the more of this stale information piles up and fills the limited capacity.
+
+Almost all later models change the same thing: **the write rule**. All of them fit one form:
+
+$$
+S_t = A_t\, S_{t-1} + (\text{write term}),
+$$ {#eq-general}
+
+where $A_t$ is a $d_k \times d_k$ matrix multiplied onto the state from the left; it decides what happens to the old memory at each step.
+
+::: {.callout-note collapse="true"}
+## Some thoughts of my own: the link to LSTM
+When I saw this form, it reminded me of my earlier work on RNNs: @eq-general looks a lot like an RNN update rule. LSTM's [@hochreiter1997long] memory cell is updated like this (the forget gate was added by @gers2000learning):
+
+$$
+c_t = f_t \odot c_{t-1} + i_t \odot g_t, \qquad
+f_t = \sigma(W_f x_t + U_f h_{t-1}), \qquad
+h_t = o_t \odot \tanh(c_t).
+$$
+
+Side by side:
+
+| | LSTM | The models in this post |
+|---|---|---|
+| State | Vector $c_t$ ($d$-dimensional) | Matrix $S_t$ ($d_k \times d_v$) |
+| Forgetting | Forget gate $f_t \odot c_{t-1}$ | $\alpha_t S_{t-1}$ (for GLA, $\mathrm{diag}(\alpha_t)\, S_{t-1}$) |
+| Write strength | Input gate $i_t$ | $\beta_t$ |
+| What is written | $g_t$, elementwise | $k_t v_t^\top$, an outer product addressed by key |
+| Gates depend on | $x_t$ **and the previous** $h_{t-1}$ | **only** $x_t$ |
+
+The mLSTM in xLSTM [@beck2024xlstm] combines the two directly: $S_t = f_t S_{t-1} + i_t\, v_t k_t^\top$, an LSTM whose state is a matrix.
+
+So forget gates and write gates are lessons inherited from gated RNNs. The Gated DeltaNet paper even calls the forget gate "a classical concept originating in the gated RNN literature" [@yang2025gated]. But these models also **drop** two things from LSTM:
+
+1. **Gates no longer depend on the previous hidden state.** For example, $\alpha = (0.5, 0.8, 0.9)$ is fully known as soon as the inputs are, so the coefficient of token 1's content at step 3, $0.8 \times 0.9 = 0.72$, can be computed without running the recurrence, which allows chunked, parallel computation. LSTM's $f_2$ needs $h_1$, which is only known after step 1 finishes, so it has to go step by step.
+2. **No nonlinearity between steps.** The state update is linear in $S$, hence the name linear RNN.
+
+Add the expansion of the state from a vector to a matrix (an idea from fast weights [@schlag2021linear]), and the capacity is much larger too.
+
+Part 1 started from "RNNs train slowly, so the Transformer was born". With linear attention, the model has turned back into an RNN, but this time a deliberately linear one: it keeps the RNN lessons about gating, drops the nonlinear dependencies that block parallel training, and makes up the capacity with a matrix state.
+:::
+
+| Model | $A_t$ | Write term | Idea |
+|---|---|---|---|
+| Linear Attention [@katharopoulos2020transformers] | $I$ | $k_t v_t^\top$ | Only ever add |
+| RetNet [@sun2023retentive] | $\gamma I$ | $k_t v_t^\top$ | Decay by a fixed ratio |
+| Mamba2 [@dao2024transformers] | $\alpha_t I$ | $k_t v_t^\top$ | Input-dependent decay (scalar) |
+| GLA [@yang2024gated] | $\mathrm{diag}(\alpha_t)$ | $k_t v_t^\top$ | Input-dependent decay (one per key dimension) |
+| DeltaNet [@schlag2021linear; @yang2024parallelizing] | $I - \beta_t k_t k_t^\top$ | $\beta_t k_t v_t^\top$ | Erase along the current key, then write |
+| Gated DeltaNet [@yang2025gated] | $\alpha_t (I - \beta_t k_t k_t^\top)$ | $\beta_t k_t v_t^\top$ | Both combined |
+
+: Write rules of the models. $\gamma$ is a constant; $\alpha_t$ and $\beta_t$ are computed from the current input ^[This only lists the main update rules I studied and is not exhaustive; there are newer refinements built on these basic rules. This post focuses on the basic rules in the table.] {#tbl-transitions}
+
+The table splits into two routes:
+
+- **Forget by time** (RetNet, Mamba2, GLA): the old memory decays a little at every step, so older information fades more.
+- **Overwrite by content** (DeltaNet): only when a new key "collides" with the old memory is that part of the old content erased and replaced.
+
+Let's look at each in turn.
+
+## Route one: forgetting by time
+
+### Decay by a fixed ratio: RetNet
+
+The simplest approach multiplies the state by a constant $\gamma < 1$ at every step:
+
+$$
+S_t = \gamma\, S_{t-1} + k_t v_t^\top.
+$$
+
+Unrolling the recurrence, what token $i$ wrote is down to $\gamma^{t-i}$ of its size by step $t$:
+
+$$
+S_t = \sum_{i \le t} \gamma^{t-i}\, k_i v_i^\top.
+$$
+
+Older information fades more, naturally making room for new information. RetNet [@sun2023retentive] uses this kind of decay^[RetNet actually gives different heads different $\gamma$, so some heads remember long and some short; it also applies a RoPE-like rotation to $q$ and $k$. Only the decay part is kept here.]. $\gamma$ sets how long the memory is:
+
+- $\gamma = 0.5$: after 5 steps only $0.5^5 \approx 0.03$ is left; the half-life is 1 token;
+- $\gamma = 0.9$: after 5 steps $0.9^5 \approx 0.59$ is still left; the half-life is about 6.6 tokens.
+
+The problem is that **the decay ignores content**. An important piece of information and an irrelevant remark fade at the same rate. With a large $\gamma$, useful information stays, but so does the noise; with a small $\gamma$, the noise clears quickly, but useful information goes with it.
+
+### Letting the input decide: Mamba2 and GLA
+
+The natural fix is to make the decay rate $\alpha_t$ depend on the current input, so the model decides when to forget. Mamba [@gu2023mamba] calls this input dependence selection.
+
+An example: after an important piece of information is written, 5 ordinary tokens follow, for which the model outputs $\alpha_t = 0.99$; after 5 steps the information is still at $0.99^5 \approx 0.95$. Then comes a token that switches topic, the model outputs $\alpha_t = 0.05$, and the old content of the state is cleared at once, down to $0.95 \times 0.05 \approx 0.05$.
+
+This way the model can remember when it should and forget quickly when it should. Depending on the shape of $\alpha_t$, there are two kinds:
+
+- **Mamba2** [@dao2024transformers]: $\alpha_t$ is a scalar, and the whole state decays together^[The first Mamba [@gu2023mamba] has a finer gate: every entry of the state has its own decay rate. But for training efficiency its state has to be very small (16 dimensions per channel). Why this happens is covered in the next post on training efficiency.].
+- **GLA** [@yang2024gated]: $\alpha_t$ is a $d_k$-dimensional vector, $A_t = \mathrm{diag}(\alpha_t)$, so **each key dimension has its own decay rate**.
+
+Using Part 1's metaphor, $S$ is a cabinet with $d_k$ drawers, and each row of $S$ is a drawer. GLA can clear each drawer at its own speed. Suppose $k_1$ and $k_2$ each stored a value, $S = k_1 v_1^\top + k_2 v_2^\top$, and this step's $\alpha_t = (1, 0.1)$:
+
+$$
+\mathrm{diag}(1, 0.1)\, S = \begin{bmatrix} 1 & 0 & 0 \\ 0 & 0.1 & 0 \end{bmatrix}.
+$$
+
+Reading with $k_1$, $v_1$ is intact; reading with $k_2$, only 0.1 of $v_2$ is left. The first drawer is kept as is, and the second is almost emptied.
+
+GLA computes its gate as $\alpha_t = \sigma(x_t W_1 W_2 + b)^{1/\tau}$, where $W_1 W_2$ is a rank-16 low-rank projection and $\tau = 16$ is a temperature. The temperature makes the model lean toward long memory from the start: at initialization $\sigma(\cdot) \approx 0.5$; without the temperature, $\alpha = 0.5$ and the half-life is just 1 token; with it, $\alpha = 0.5^{1/16} \approx 0.958$ and the half-life is exactly $\tau = 16$ tokens.
+
+The GLA paper ablates several gates: no gate, a fixed scalar decay, an input-dependent scalar gate, and an input-dependent per-dimension gate. Each is better than the last: any gate is far better than none, input-dependent beats fixed, and per-dimension beats scalar (see Table 4 of @yang2024gated).
+
+### The limit of this route: forgetting only along the axes
+
+GLA can already forget selectively per dimension, but the "dimensions" are fixed coordinate axes. If a piece of information has a diagonal key, it is spread over several drawers.
+
+Go back to the example with 3 keys, $S = k_1 v_1^\top + k_2 v_2^\top + k_3 v_3^\top$, with $k_3 = (0.707, 0.707)$. Suppose we now want to forget $v_3$ but keep $v_1$ and $v_2$:
+
+- clear only the second drawer, $\alpha = (1, 0.1)$: reading with $k_3$ still returns $0.55\, v_3$, while $v_2$ is almost gone;
+- clear both drawers, $\alpha = (0.1, 0.1)$: $v_3$ is gone, but $v_1$ and $v_2$ are down to 0.1 as well.
+
+Decaying along the axes can't delete just the content of one diagonal key. To delete by content, we need another mechanism.
+
+## Route two: overwriting by content (the delta rule)
+
+### Read the old value, then write the new one
+
+The idea of the delta rule [@schlag2021linear] is direct: before writing, read the old content with the current key, then decide how to rewrite it.
+
+1. **Read the old value**: $v_t^{\text{old}} = S_{t-1}^\top k_t$, i.e. query the current state with $k_t$;
+2. **Compute the new value**: $v_t^{\text{new}} = \beta_t v_t + (1 - \beta_t)\, v_t^{\text{old}}$, where $\beta_t \in (0, 1)$ is the input-dependent "write strength";
+3. **Replace**: erase the old value and write the new one.
+
+$$
+S_t = S_{t-1} - k_t (v_t^{\text{old}})^\top + k_t (v_t^{\text{new}})^\top
+    = S_{t-1} + \beta_t\, k_t \big(v_t - v_t^{\text{old}}\big)^\top.
+$$ {#eq-delta}
+
+What is written is no longer $v_t$ itself but its difference from the old value, $v_t - v_t^{\text{old}}$; hence the name "delta".
+
+::: {.callout-note collapse="true"}
+## Derivation: writing it as $A_t S_{t-1} + \text{write term}$
+Substitute $v_t^{\text{old}} = S_{t-1}^\top k_t$ into @eq-delta:
+
+$$
+S_t = S_{t-1} - \beta_t\, k_t k_t^\top S_{t-1} + \beta_t\, k_t v_t^\top
+    = (I - \beta_t\, k_t k_t^\top)\, S_{t-1} + \beta_t\, k_t v_t^\top.
+$$
+
+This is the DeltaNet row of @tbl-transitions: $A_t = I - \beta_t k_t k_t^\top$. Note that $A_t$ depends on $k_t$: how the state is treated depends on what is being written.
+:::
+
+An example, using the setting from the start: keys are 2-dimensional and values are 3-dimensional one-hot vectors, so the state $S$ is a $2 \times 3$ matrix, initially all zeros.
+
+$$
+k_1 = \begin{bmatrix} 1 \\ 0 \end{bmatrix}, \qquad
+v_1 = \begin{bmatrix} 1 \\ 0 \\ 0 \end{bmatrix}, \qquad
+v_3 = \begin{bmatrix} 0 \\ 0 \\ 1 \end{bmatrix}.
+$$
+
+**Step 1: write $k_1 \to v_1$.** The state is empty, so the old value read out is 0, and this step is the same as linear attention, a direct write (take $\beta = 1$):
+
+$$
+S = k_1 v_1^\top = \begin{bmatrix} 1 & 0 & 0 \\ 0 & 0 & 0 \end{bmatrix}.
+$$
+
+The first row corresponds to the direction of $k_1$ and holds $v_1$; the second row, the other direction, is still empty.
+
+**Step 2: write a new value under the same key, $k_1 \to v_3$.** First read the old value with $k_1$: $v^{\text{old}} = S^\top k_1 = (1, 0, 0) = v_1$. Then write $\beta\, k_1 (v_3 - v_1)^\top$ per @eq-delta, where $v_3 - v_1 = (-1, 0, 1)$:
+
+- **$\beta = 1$**:
+  $$
+  S = \begin{bmatrix} 1 & 0 & 0 \\ 0 & 0 & 0 \end{bmatrix} + \begin{bmatrix} -1 & 0 & 1 \\ 0 & 0 & 0 \end{bmatrix}
+    = \begin{bmatrix} 0 & 0 & 1 \\ 0 & 0 & 0 \end{bmatrix}.
+  $$
+  Reading with $k_1$ again picks out the first row, $(0, 0, 1) = v_3$: the old value has been completely replaced.
+- **$\beta = 0.5$**: half the difference, $(-0.5, 0, 0.5)$, is written, the first row becomes $(0.5, 0, 0.5)$, and the read is half old, half new. $\beta$ controls *how much* is replaced.
+
+By contrast, linear attention simply adds $k_1 v_3^\top$ in step 2, the first row becomes $(1, 0, 1)$, and the read is $v_1 + v_3$. The delta rule reads $v_3$: **writing the same key again updates instead of accumulating.**
+
+### A geometric view: erasing along the key
+
+What does $A_t = I - \beta_t k_t k_t^\top$ do to the state? Look at its eigenvalues (assuming $k_t$ is normalized, $\|k_t\| = 1$):
+
+- along $k_t$: $A_t k_t = (1 - \beta_t)\, k_t$, so the content in this direction is cut by $\beta_t$;
+- in all directions orthogonal to $k_t$ ($d_k - 1$ of them): the eigenvalue is 1, completely unaffected.
+
+With $\beta_t = 1$, $A_t$ is a projection: it wipes out everything along $k_t$ and leaves the other directions untouched. For example, with $k_t = (0.6, 0.8)$:
+
+$$
+A_t = I - k_t k_t^\top = \begin{bmatrix} 0.64 & -0.48 \\ -0.48 & 0.36 \end{bmatrix}, \qquad
+A_t \begin{bmatrix} 0.6 \\ 0.8 \end{bmatrix} = \begin{bmatrix} 0 \\ 0 \end{bmatrix}, \qquad
+A_t \begin{bmatrix} 0.8 \\ -0.6 \end{bmatrix} = \begin{bmatrix} 0.8 \\ -0.6 \end{bmatrix}.
+$$
+
+Compare with GLA (@fig-erase): GLA can only decay along fixed coordinate axes, while the delta rule can erase along **any direction**, chosen by the current key.
+
+::: {#fig-erase}
+{{< include _fig-erase.en.qmd >}}
+
+What a few stored keys become after one step of forgetting (a stored $k\, v^\top$ becomes $(A_t k)\, v^\top$ after $A_t$, as if the key were changed to $A_t k$). Left: GLA decays along the axes, so every key with a component in dimension 2 is weakened, including the diagonal $k_3$. Right: the delta rule only removes the component along the current key. $a$ points along the current key and is erased completely; $b$ is orthogonal to it and untouched; $c$ loses only its component along the current key.
+:::
+
+### When capacity runs out: the newest is the most accurate
+
+The delta rule does not add capacity: 2-dimensional keys can still store only 2 pieces of information cleanly. What it changes is **what happens once capacity runs out**.
+
+Back to the example with 3 keys, in the same setting as at the start: $k_1 = (1, 0)$, $k_2 = (0, 1)$, $k_3 = (0.707, 0.707)$, $v_1, v_2, v_3$ are 3-dimensional one-hot vectors, and the state $S$ is $2 \times 3$.
+
+**Step 1: store $k_1 \to v_1$ and $k_2 \to v_2$.** The two keys are orthogonal, so writing the second reads an old value of 0, and the delta rule gives the same result as linear attention:
+
+$$
+S = k_1 v_1^\top + k_2 v_2^\top = \begin{bmatrix} 1 & 0 & 0 \\ 0 & 1 & 0 \end{bmatrix}.
+$$
+
+Each direction holds one value, and the 2-dimensional capacity is used up.
+
+**Step 2: write $k_3 \to v_3$ with the delta rule ($\beta = 1$).** $k_3$ is diagonal and overlaps both earlier keys. First read the old value with it, i.e. take 0.707 of each row and add them:
+
+$$
+v^{\text{old}} = S^\top k_3 = 0.707 \times (1, 0, 0) + 0.707 \times (0, 1, 0) = (0.707,\ 0.707,\ 0).
+$$
+
+The difference to write is $v_3 - v^{\text{old}} = (-0.707, -0.707, 1)$. Both components of $k_3$ are 0.707, so each row gets $0.707 \times (-0.707, -0.707, 1) = (-0.5, -0.5, 0.707)$ added:
+
+$$
+S = \begin{bmatrix} 1 & 0 & 0 \\ 0 & 1 & 0 \end{bmatrix} + \begin{bmatrix} -0.5 & -0.5 & 0.707 \\ -0.5 & -0.5 & 0.707 \end{bmatrix}
+  = \begin{bmatrix} 0.5 & -0.5 & 0.707 \\ -0.5 & 0.5 & 0.707 \end{bmatrix}.
+$$
+
+For comparison, linear attention simply adds $k_3 v_3^\top$ in step 2 and gets $\begin{bmatrix} 1 & 0 & 0.707 \\ 0 & 1 & 0.707 \end{bmatrix}$, the state from Part 1. Reading with $k_3$ and $k_1$ ($k_2$ is symmetric to $k_1$):
+
+| Read with | Linear attention returns | Delta rule returns |
+|---|---|---|
+| $k_3$ | $0.707\, v_1 + 0.707\, v_2 + v_3$ | $v_3$ (exact) |
+| $k_1$ | $v_1 + 0.707\, v_3$ | $0.5\, v_1 - 0.5\, v_2 + 0.707\, v_3$ |
+
+: Reads from the two write rules when 3 keys are stored in 2 dimensions {#tbl-delta-crowded}
+
+The delta rule guarantees that **the most recently written content can be read exactly**, at the cost of rewriting the old content that overlaps it in direction. Linear attention piles everything together so nothing reads accurately. Once capacity is full, something has to give, and the delta rule chooses to protect the new content.
+
+### Why the keys are L2-normalized
+
+The analysis above assumed $\|k_t\| = 1$. Without normalization, the eigenvalue along $k_t$ is $1 - \beta_t \|k_t\|^2$, so what actually matters is the product $\beta_t \|k_t\|^2$:
+
+- **It can diverge**: with $k = (3, 0)$ and $\beta = 0.5$, the eigenvalue is $1 - 0.5 \times 9 = -3.5$. The content in this direction is multiplied by $-3.5$ at every step and quickly blows up. Stability requires $0 \le \beta_t \|k_t\|^2 \le 2$.
+- **$\beta$ no longer controls the erase strength**: @schlag2021linear used L1 normalization (non-negative features summing to 1), which ensures stability, but then $\|k\|_2^2$ depends on the key's shape. With $d = 4$, a one-hot key has $\|k\|_2^2 = 1$ while a uniform key has only $0.25$. With the same $\beta = 1$, the first erases completely and the second only a quarter.
+
+@yang2024parallelizing switched to L2 normalization, $\|k_t\|_2 = 1$, so the eigenvalue is exactly $1 - \beta_t$, the erase strength is fully set by $\beta_t$, and $\beta_t = 1$ means complete replacement. The effect is clear: on a 340M model, just replacing L1 with L2 noticeably improves both perplexity and commonsense-reasoning accuracy (see Table 1 of @yang2024parallelizing).
+
+### Another view: one gradient step per token
+
+Think of the state $S$ as the weights of a linear layer that should map keys to values: we want $S^\top k_t \approx v_t$. For token $t$, define a squared loss:
+
+$$
+\mathcal{L}_t(S) = \tfrac{1}{2}\, \big\|S^\top k_t - v_t\big\|^2 .
+$$
+
+Take the gradient at $S_{t-1}$ and step with learning rate $\beta_t$:
+
+$$
+S_t = S_{t-1} - \beta_t\, \nabla \mathcal{L}_t(S_{t-1}) = S_{t-1} + \beta_t\, k_t \big(v_t - S_{t-1}^\top k_t\big)^\top,
+$$
+
+which is exactly @eq-delta. So the delta rule is: **for each token, take one gradient step on the state using that token's (key, value) pair**. The rule dates back to adaptive filtering in 1960 (the Widrow–Hoff rule, also called the LMS algorithm) [@widrow1960adaptive].
+
+Linear attention fits the same framework with a linear loss $-k_t^\top S\, v_t$ instead. Its gradient is the constant $-k_t v_t^\top$, regardless of how accurate the current read is. That is the fundamental difference:
+
+- **Squared loss**: the gradient is proportional to the error. Content that is already remembered has zero error and isn't written again.
+- **Linear loss**: it adds every time, remembered or not.
+
+The simplest example: the state is a single number, and the same pair $(k, v) = (1, 2)$ is written 4 times.
+
+| Writes | 1 | 2 | 3 | 4 |
+|---|---|---|---|---|
+| Linear attention | 2 | 4 | 6 | 8 |
+| Delta rule ($\beta = 0.5$) | 1 | 1.5 | 1.75 | 1.875 |
+
+: How the state changes when the same key-value pair is written repeatedly {#tbl-repeat}
+
+Linear attention keeps growing, while the delta rule converges to the correct value 2, halving the error with every write.
+
+From this angle, the state $S$ is a set of **fast weights**: the model parameters $W_Q$, $W_K$, $W_V$ are slow weights trained over the whole dataset, while $S$ is learned on the fly within each sequence and discarded at the end of it [@schlag2021linear].
+
+### Results and costs
+
+When @schlag2021linear proposed DeltaNet, it could only be trained by stepping through the recurrence, which didn't scale. @yang2024parallelizing found a parallel training algorithm (the topic of the next post) and scaled it to 1.3B parameters:
+
+- **Synthetic recall**: in the hardest setting of multi-query associative recall (MQAR, sequence length 512 with 64 key-value pairs), DeltaNet scores perfectly even without short convolutions.
+- **Better recall at equal state size**: at 340M, where DeltaNet and GLA have the same state size, DeltaNet is better on all three real recall tasks: SWDE, SQuAD and FDA.
+- **But it loses with a smaller state**: at 1.3B, DeltaNet's state is only half of GLA's^[The root cause is that DeltaNet's state is coupled along the key dimension: reading the old value $S^\top k_t$ sums over the entire key dimension, so the training kernel can't be tiled along the key dimension as GLA's can, and one compute unit must hold the whole key dimension. The larger the head dimension, the more on-chip storage the state takes and the slower training gets, so experiments use only 128 per head, while GLA, which can be tiled, uses 256 key dimensions per head. @yang2024parallelizing also points out in its limitations section that this limits DeltaNet's state size; the ablation in @yang2025gated considers 128 a trade-off between quality and efficiency. The details are in the next post.], and it is worse than GLA on all three tasks (see Table 1 of @yang2024parallelizing for the numbers).
+
+It has its own weakness too: **it can't clear memory quickly**. The delta rule only erases along the current key, so old content stays as long as no new key touches it. When the context switches and everything before is useless, it can only erase slowly, one direction at a time. @yang2024parallelizing also found that DeltaNet extrapolates poorly to longer sequences and speculated that the missing decay is the reason.
+
+## Combining the two: Gated DeltaNet
+
+The two mechanisms complement each other: forget gates are good at clearing quickly and wholesale, and the delta rule is good at precise rewriting. Gated DeltaNet [@yang2025gated] puts both in one update:
+
+$$
+S_t = \alpha_t \big(I - \beta_t\, k_t k_t^\top\big)\, S_{t-1} + \beta_t\, k_t v_t^\top .
+$$ {#eq-gdn}
+
+- $\alpha_t \to 0$: clear the whole state, then write;
+- $\alpha_t \to 1$: reduce to the plain delta rule.
+
+An example, in the same setting as before: $k_1 = (1, 0)$, $k_2 = (0, 1)$, $v_1, v_2, v_3$ are 3-dimensional one-hot vectors, and the state $S$ is $2 \times 3$. Earlier, $k_1 \to v_1$ and $k_2 \to v_2$ were stored:
+
+$$
+S_{t-1} = \begin{bmatrix} 1 & 0 & 0 \\ 0 & 1 & 0 \end{bmatrix}.
+$$
+
+Now the topic switches: everything before is outdated, and in the new topic $k_1$ maps to $v_3$. The model outputs $\alpha_t = 0.05$ and $\beta_t = 1$ and writes $k_1 \to v_3$. Since $\alpha_t$ is a scalar, @eq-gdn can be split into two small steps, decay first and then the delta-rule write, with the same result:
+
+**Step 1: decay everything.** Multiply the whole state by 0.05:
+
+$$
+\alpha_t S_{t-1} = \begin{bmatrix} 0.05 & 0 & 0 \\ 0 & 0.05 & 0 \end{bmatrix}.
+$$
+
+**Step 2: apply the delta rule to the decayed state.** Read the old value $(0.05, 0, 0)$ with $k_1$; the difference is $v_3 - (0.05, 0, 0) = (-0.05, 0, 1)$, added to the first row, which belongs to $k_1$:
+
+$$
+S_t = \begin{bmatrix} 0.05 & 0 & 0 \\ 0 & 0.05 & 0 \end{bmatrix} + \begin{bmatrix} -0.05 & 0 & 1 \\ 0 & 0 & 0 \end{bmatrix}
+    = \begin{bmatrix} 0 & 0 & 1 \\ 0 & 0.05 & 0 \end{bmatrix}.
+$$
+
+Reading with $k_1$ gives a clean $v_3$; reading with $k_2$ leaves only $0.05\, v_2$. Comparing the three write rules:
+
+| Write rule | $S_t$ after writing | Read with $k_1$ | Read with $k_2$ |
+|---|---|---|---|
+| Forget gate only ($\alpha = 0.05$, plain add) | $\begin{bmatrix} 0.05 & 0 & 1 \\ 0 & 0.05 & 0 \end{bmatrix}$ | $0.05\, v_1 + v_3$ | $0.05\, v_2$ |
+| Delta rule only ($\beta = 1$) | $\begin{bmatrix} 0 & 0 & 1 \\ 0 & 1 & 0 \end{bmatrix}$ | $v_3$ | $v_2$ (old topic still there) |
+| Gated DeltaNet (both) | $\begin{bmatrix} 0 & 0 & 1 \\ 0 & 0.05 & 0 \end{bmatrix}$ | $v_3$ | $0.05\, v_2$ |
+
+: The three write rules at a topic switch {#tbl-gdn-example}
+
+With the forget gate only, the old topic is cleared, but reading $k_1$ still mixes in a bit of $v_1$. With the delta rule only, $k_1$ is rewritten precisely, but the old topic under $k_2$ stays untouched. Combined, the old topic is cleared wholesale and the new content is written precisely.
+
+The $\alpha_t$ here is a scalar, using Mamba2's parameterization rather than a per-dimension vector like GLA's. The reason is training efficiency: a scalar commutes with $I - \beta_t k_t k_t^\top$, a per-dimension vector does not, and that makes the parallel training algorithm much more complicated (covered in the next post). Combining per-dimension gates with the delta rule is the direction of later work such as KDA.
+
+::: {.callout-tip collapse="true"}
+## Code: four write rules in one function
+This recurrent form is only for illustration; training does not compute it step by step. The same key is written with two different values, then read:
+
+```python
+import torch
+
+def recurrent(q, k, v, alpha=None, beta=None):
+    """One recurrence (row convention, S is d_k × d_v): decay by the forget gate, then write."""
+    S = torch.zeros(k.shape[1], v.shape[1])
+    out = []
+    for t in range(k.shape[0]):
+        if alpha is not None:                       # forget gate: scale the whole state
+            S = alpha[t] * S
+        if beta is None:                            # linear attention: just add
+            S = S + torch.outer(k[t], v[t])
+        else:                                       # delta rule: read the old value, rewrite by β
+            v_old = k[t] @ S
+            S = S + beta[t] * torch.outer(k[t], v[t] - v_old)
+        out.append(q[t] @ S)
+    return torch.stack(out)
+
+k = torch.tensor([[1., 0.], [1., 0.]])               # the same key written twice
+v = torch.tensor([[1., 0., 0.], [0., 0., 1.]])       # first v1, later changed to v3
+q = k
+print(recurrent(q, k, v)[-1])                                        # linear attention: [1, 0, 1]
+print(recurrent(q, k, v, alpha=torch.tensor([1., 0.5]))[-1])          # forget gate: [0.5, 0, 1]
+print(recurrent(q, k, v, beta=torch.tensor([1., 1.]))[-1])            # delta rule: [0, 0, 1]
+print(recurrent(q, k, v, alpha=torch.tensor([1., 0.5]), beta=torch.tensor([1., 1.]))[-1])  # both: [0, 0, 1]
+```
+
+The forget gate can only fade the old value, so the read still contains half of $v_1$; the delta rule replaces it with $v_3$ outright.
+:::
+
+### The online-learning view
+
+The previous section showed that the delta rule is one step of gradient descent. The Gated DeltaNet paper borrows the framework of Longhorn [@liu2024longhorn] to cast all these models as an online-learning optimization problem: at each step, choose a new state $S$ that balances "don't move too far from the old state" against "write the new information".
+
+| Model | Objective minimized at each step | Resulting update |
+|---|---|---|
+| Linear Attention | $\|S - S_{t-1}\|_F^2 - 2\, k_t^\top S\, v_t$ | $S_{t-1} + k_t v_t^\top$ |
+| Mamba2 | $\|S - \alpha_t S_{t-1}\|_F^2 - 2\, k_t^\top S\, v_t$ | $\alpha_t S_{t-1} + k_t v_t^\top$ |
+| DeltaNet | $\|S - S_{t-1}\|_F^2 - 2\, k_t^\top S\, \beta_t (v_t - S_{t-1}^\top k_t)$ | $(I - \beta_t k_t k_t^\top) S_{t-1} + \beta_t k_t v_t^\top$ |
+| Gated DeltaNet | $\|S - \alpha_t S_{t-1}\|_F^2 - 2\, k_t^\top S\, \beta_t (v_t - \alpha_t S_{t-1}^\top k_t)$ | $\alpha_t (I - \beta_t k_t k_t^\top) S_{t-1} + \beta_t k_t v_t^\top$ |
+
+: The models from the online-learning view (adapted from Table 1 of @yang2025gated, rewritten in this post's row convention) {#tbl-online}
+
+The first term, $\|S - S_{t-1}\|_F^2$, is a regularizer: the farther the new state is from the old one, the higher the cost. Its job is to retain memory, and that is also where the problem lies. A scalar example: the old state is $s_{\text{old}} = 5$, and a new pair $k = 1$, $v = 1$ arrives.
+
+- **Linear attention**: the objective is $(s - 5)^2 - 2s$, minimized at $s = 6$, so the old information is kept in full. Forgetting the old information and keeping only the new ($s = 1$) would cost $(1 - 5)^2 = 16$ in the regularizer, which is so large that the optimum never chooses it.
+- **With $\alpha = 0.1$**: the objective becomes $(s - 0.5)^2 - 2s$, minimized at $s = 1.5$, so the old information is mostly cleared.
+
+In other words, $\alpha_t$ doesn't weaken the regularizer; it **moves the anchor from $S_{t-1}$ to $\alpha_t S_{t-1}$**, letting the model leave the old state when it needs to. From the gradient-descent view, this is weight decay on the fast weights.
+
+::: {.callout-note collapse="true"}
+## Derivation: linear attention as an example
+Take the derivative of the objective $\|S - S_{t-1}\|_F^2 - 2\, k_t^\top S\, v_t$ with respect to $S$ and set it to 0:
+
+$$
+2\,(S - S_{t-1}) - 2\, k_t v_t^\top = 0 \quad\Longrightarrow\quad S = S_{t-1} + k_t v_t^\top.
+$$
+
+The other rows are derived the same way, just replacing the anchor $S_{t-1}$ with $\alpha_t S_{t-1}$, or the write target $v_t$ with the error $\beta_t (v_t - S_{t-1}^\top k_t)$.
+:::
+
+The framework also points to further improvements: nonlinear models, momentum, regression over the whole history, and so on (see the related-work section of @yang2025gated). The cost is that the state update is no longer linear and can't be trained exactly in parallel with the methods in the next post.
+
+### Experiments: what each mechanism is good for
+
+The paper designs a case study using single-needle retrieval (S-NIAH) from RULER [@hsieh2024ruler]: a key-value pair (the needle) is hidden in a long text (the haystack), and at the end the model is asked for the value given the key. Three variants test different abilities:
+
+- **S-NIAH-1**: the haystack is repeated synthetic text with almost no information, and the needle is a number. It tests **long-term retention**: does the needle get lost as it moves further away?
+- **S-NIAH-2**: the haystack is real essays, full of information, and the needle is still a number. It tests **memory management**: can the needle survive when the state is flooded with irrelevant content?
+- **S-NIAH-3**: the haystack is real essays, and the needle is a UUID (a long random string). It tests **precise memorization of complex content**.
+
+The paper compares 1.3B DeltaNet, Mamba2 and Gated DeltaNet at lengths from 1K to 8K (full results in Table 2 of @yang2025gated). The three sets of results match three conclusions:
+
+- **Decay hurts long-term retention** (S-NIAH-1): Mamba2 drops sharply beyond 2K; however useless the background, the gate keeps fading the needle. DeltaNet has no decay, and the repeated background only overwrites along its own key directions, never touching the needle, so it scores nearly perfectly. Gated DeltaNet sits in between: far more stable than Mamba2, but below DeltaNet from 2K on, which is the price of the gate.
+- **Without clearing, memories collide** (S-NIAH-2): once real essays fill the state, DeltaNet's accuracy already falls below half at 2K. Mamba2 and Gated DeltaNet can filter out irrelevant content with the gate.
+- **The delta rule memorizes more precisely** (S-NIAH-3): once the values become complex, Mamba2 drops quickly, while Gated DeltaNet does clearly better.
+
+On more standard benchmarks (1.3B parameters, 100B tokens), Gated DeltaNet beats both Mamba2 and DeltaNet on commonsense reasoning and real recall tasks, though only slightly ahead of Mamba2 (see Tables 3 and 4 of @yang2025gated).
+
+The paper also tries hybrid architectures: Gated DeltaNet interleaved with sliding-window attention (softmax attention over only the most recent 2K tokens), optionally with Mamba2 layers as well. The best hybrid even beats a pure Transformer on recall tasks. This is the same idea as Qwen3.5, mentioned at the start of Part 1: most layers use cheap Gated DeltaNet to manage compressed memory, and a few attention layers do the precise lookups.
+
+## Summary
+
+| | What triggers forgetting | Granularity | Representative model |
+|---|---|---|---|
+| Fixed decay | Time | Whole state, fixed ratio | RetNet |
+| Selective decay | Time, with input-dependent rate | Scalar: whole state | Mamba2 |
+| | | Vector: per key dimension | GLA |
+| Delta rule | Content: when a new key overlaps old memory | Any direction along the current key | DeltaNet |
+| Both combined | Time + content | Scalar gate clears wholesale, delta rule rewrites precisely | Gated DeltaNet |
+
+: Comparing the two routes {#tbl-summary}
+
+Back to the two problems from the start:
+
+- **Old information can't be deleted**: forget gates let it fade over time, the delta rule turns a repeated write of the same key into an update, and Gated DeltaNet does both.
+- **Limited capacity**: this is not solved. These methods change *what stays once capacity is full*, not the capacity itself. How large the state should be, and whether to spend dimensions on keys or on values, is something I'm running small MQAR experiments on and will share later.
+
+One question remains unavoidable: the $A_t$ in @tbl-transitions keeps getting more complex, from the identity to a diagonal matrix to a dense matrix that depends on the key. Part 1 mentioned that later work trains linear attention efficiently with chunkwise parallelism. Now that every step multiplies by a different $A_t$, can it still be parallel? That is the topic of [Part 3](../attention-03/en.qmd): how GLA handles per-dimension decay, and how DeltaNet uses the WY representation and the UT transform to turn even a dense transition matrix back into matrix multiplications.
+
+## References
+
+::: {#refs}
+:::
