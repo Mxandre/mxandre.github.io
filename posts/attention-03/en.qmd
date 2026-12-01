@@ -19,6 +19,8 @@ comments:
 This is Part 3 of the attention series. [Part 1](../attention-01/en.qmd) introduced FlashAttention and linear attention, and [Part 2](../attention-02/en.qmd) showed how forget gates and the delta rule reshape linear attention's write rule. This post answers the question Part 2 left open: once the write rule becomes more complex, how can training still run in parallel and fast?
 
 If you find anything wrong or inaccurate, please point it out in the comments at the end.
+
+**Update (2026-12-01)**: a new [appendix](#sec-appendix-fla) at the end uses fla's source code and a few small experiments to look at why the key dimension can't exceed 256, and whether lifting the limit is worth it.
 :::
 
 ::: {.callout-tip}
@@ -538,7 +540,7 @@ print((chunk_gdn(q, k, v, ones, beta) - recurrent_gdn(q, k, v, ones, beta)).abs(
 This is only a reference implementation to illustrate the algorithm. A real kernel also has to handle tiled loading, precision and the backward pass; the fla library has a complete implementation [@yang2024fla].
 :::
 
-## The hardware cost: the key dimension can't be tiled
+## The hardware cost: the key dimension can't be tiled {#sec-dk-tiling}
 
 The algorithm settles whether the computation can be written as matmuls, but DeltaNet has a hardware limitation that GLA doesn't.
 
@@ -588,6 +590,163 @@ These are issues I found while reading and checked numerically, for reference wh
 - **DeltaNet** (@yang2024parallelizing, arXiv v6) §3.2: the elementwise formula for the fully parallel form omits $\beta_j$.
 - **Gated DeltaNet** (@yang2025gated, arXiv v3) §3.3: the mask $M$ in the output formula should be $\Gamma$.
 :::
+
+## Appendix: the $d_k \le 256$ limit, seen from fla's source code {#sec-appendix-fla}
+
+The section ["The hardware cost"](#sec-dk-tiling) above says that fla's Gated DeltaNet supports keys of at most 256 dimensions. After writing this post, I read the forward and backward Triton kernels of `ChunkGatedDeltaRuleFunction` in fla (commit [`399504c`](https://github.com/fla-org/flash-linear-attention/tree/399504c60f865e8fb76c949eeb869cab9d3a676d), 2026-11-26) and ran a few small experiments on a GH200, to answer three questions: where exactly the limit comes from, whether lifting it is worth it in terms of quality, and whether the speed can keep up once it is lifted.
+
+### Where the limit comes from: state that must stay on chip
+
+fla splits the core of one Gated DeltaNet layer's forward pass into 5 steps, matching the parts of @eq-chunk-gdn:
+
+| Step | Computation | Parallelism |
+|---|---|---|
+| 1 | Cumulative $\log \gamma$ of the gate within each chunk | Chunks in parallel |
+| 2 | Build $\mathbf{L}$ and compute $T = \mathbf{L}^{-1}\mathrm{diag}(\beta)$ | Chunks in parallel |
+| 3 | $U = TV$, $W = T(\gamma \odot K)$ | Chunks in parallel |
+| 4 | Pass the state from chunk to chunk: $D = U - W S_{[n]}$, $S_{[n+1]} = \gamma_C S_{[n]} + ((\gamma_C / \gamma) \odot K)^\top D$ | **Chunks in sequence** |
+| 5 | Output $O_{[n]}$ | Chunks in parallel |
+
+: The Gated DeltaNet forward pass in fla {#tbl-fla-fwd}
+
+`assert K <= 256` appears only in the sequential kernel of step 4, and in its mirror image in the backward pass.
+
+**Why only the sequential kernel is limited.** The parallel kernels split $d_k$ into segments (for example 64 dimensions each) and loop over them inside a thread block, accumulating a $C \times C$ result or a slice of a $C \times d_v$ result whose size does not depend on $d_k$; a larger $d_k$ just means more loop iterations. The sequential kernel is different. Each thread block owns a slice of one head's value dimension (of width $B_v$, `BV` in the code), and the state it holds is a $d_k \times B_v$ block that **has to stay in registers across every chunk of the sequence**. Each chunk first uses the complete state to compute $W S_{[n]}$ (a sum over all of $d_k$) and then writes the result back into the state. The parallel kernels segment their inputs, and each segment can be thrown away once it has been used; here the thing being segmented is the state itself, and every segment is read and updated in every chunk and needed again by the next one, so all segments have to stay resident at the same time. Segmenting splits the computation, not the storage. fla's sequential kernel does compute in segments: it writes the state by hand as four $64 \times B_v$ variables (`b_h1` to `b_h4`, [lines 109–115](https://github.com/fla-org/flash-linear-attention/blob/399504c60f865e8fb76c949eeb869cab9d3a676d/fla/ops/common/chunk_delta_h.py#L109-L115)), and 256 is exactly 4 × 64.
+
+**A training step runs the sequential pass three times.** The forward pass saves $\mathbf{L}^{-1}$ but not the state at the start of each chunk. There is one $d_k \times d_v$ state per chunk, which amounts to $d_k d_v / C$ numbers per token. With $d_k = d_v = 128$ and $C = 64$, that is 256 numbers per token, while each token's $q$ has only 128; storing the states of all chunks would cost as much as storing $q$ two more times. With batch 8, 16 heads, 24 layers and sequence length 4096, that adds up to about 6 GB across all layers. So the backward pass first recomputes the states of all chunks, then propagates the gradient of the state from back to front. The forward pass, the recomputation and the gradient pass are all sequential, and all three hit the same limit.
+
+**Are there enough registers?** The state is stored in fp32 and split evenly among all threads of a thread block. On Hopper, fla configures this kernel with only 2 or 4 warps ([line 37](https://github.com/fla-org/flash-linear-attention/blob/399504c60f865e8fb76c949eeb869cab9d3a676d/fla/ops/common/chunk_delta_h.py#L37)), that is, at most 128 threads. With $B_v = 32$, the state alone needs $d_k \times 32 / 128 = d_k / 4$ numbers per thread, on top of the $W$, $K$ and other data loaded for each chunk. Measured in the experiments of the next subsection (4 warps):
+
+| $d_k$ | Registers per thread | Spills |
+|---|---|---|
+| 128 | 96 | 0 |
+| 256 | 162 | 0 |
+| 512 | 255 (the limit) | 80 |
+
+: Register use of the sequential kernel with 4 warps and $B_v = 32$ (each at its fastest number of pipeline stages) {#tbl-fla-regs}
+
+At $d_k = 512$ the kernel hits the limit of 255 registers per thread and starts to spill.
+
+::: {.callout-note collapse="true"}
+## Concepts: programs, warps, registers and spills
+- A **program** in Triton is a thread block, running on one SM (streaming multiprocessor; an H100 or GH200 has 132). Launching a kernel specifies a grid, and each program in the grid handles one independent piece of work, such as "the 3rd slice of the value dimension of the 2nd head". Different programs can't synchronize with each other.
+- A program consists of `num_warps` × 32 threads. Triton code is written from the point of view of the whole program, e.g. `tl.zeros([256, 32])`; the compiler splits the elements of this tensor evenly among the program's threads, and each thread holds its share in its own registers.
+- Registers are the fastest storage but there are few of them: at most 255 per thread (4 bytes each), and 65536 per SM. More warps means fewer elements and fewer registers per thread, at the cost of fewer programs running at the same time on one SM.
+- When a thread needs more than 255 values, the excess is **spilled** to device memory and has to be moved back and forth every time it is used, which slows the kernel down noticeably.
+:::
+
+### Is lifting $d_k$ worth it: small MQAR experiments
+
+Near the end of Part 2 I mentioned that I was running small MQAR experiments [@arora2024zoology] to see whether the state's dimensions are better spent on the key or on the value. If a larger $d_k$ brings no better results, there is no need to break the limit.
+
+The setup follows Zoology's MQAR configuration: a small two-layer model whose first layer is a short convolution and whose second layer is Gated DeltaNet, with no MLP and $d_\text{model} = 256$. The comparison is between ways of spending **the same state size** (state size = number of value heads × $d_k$ × $d_v$):
+
+| State | Config | $d_k$ | $d_v$ | qk heads / v heads | Note |
+|---|---|---|---|---|---|
+| 64K | G2 | 256 | 256 | 1 / 1 | Spent on the key |
+| 64K | G3 | 128 | 256 | 2 / 2 | Wider value (expand_v = 2) |
+| 64K | G4 | 128 | 128 | 2 / 4 | Several value heads share a key (GVA) |
+| 256K | G5 | 512 | 512 | 1 / 1 | Spent on the key, beyond fla's limit |
+| 256K | G6 | 256 | 1024 | 1 / 1 | Wider value (expand_v = 4) |
+| 256K | G7 | 256 | 256 | 1 / 4 | GVA |
+
+: Configurations of the MQAR experiments {#tbl-mqar-configs}
+
+Each configuration was trained for 6000 steps with 3 seeds. The table shows the mean ± standard deviation of the final accuracy:
+
+| State | Key-value pairs | Spent on the key | Wider value | GVA |
+|---|---|---|---|---|
+| 64K | 512 | G2: **0.983** ± 0.004 | G3: 0.913 ± 0.092 | G4: 0.863 ± 0.104 |
+| 256K | 1024 | G5: **0.992** ± 0.001 | G6: 0.990 ± 0.003 | G7: 0.964 ± 0.029 |
+
+: MQAR results (the 64K row is each configuration's best of 3 learning rates; the 256K row used a single learning rate) {#tbl-mqar-results}
+
+- **At 64K, a larger $d_k$ learns faster and more reliably**, and is less sensitive to the learning rate. Still, G3 and G4 each have one seed that reaches 0.98, so it doesn't look like $d_k = 128$ "can't store it"; it looks more like it is harder to learn.
+- **At 256K, the gap almost disappears**: $d_k = 512$ is only 0.002 above $d_k = 256$ with a wider value. All three seeds of G5 reach 0.99 at around 4000 steps on average, while two of G6's seeds do, a bit later. A wider value is clearly better than GVA.
+- **Limitations**: training stops early once accuracy reaches 0.99, and both G5 and G6 sit close to this ceiling, so the task may not be hard enough (the harder setting with 2048 pairs hasn't been run); only one learning rate was tried at 256K; each group has only 3 seeds; MQAR is a synthetic task and the model is tiny; and G6's Gated DeltaNet layer has more parameters than G5's (about 925K vs 663K).
+
+In these settings, going from $d_k = 256$ to 512 brings little over widening the value, which the existing kernels already support.
+
+### Can a larger $d_k$ run fast: pushing the sequential kernel to 512 dimensions
+
+Following fla, I wrote a simplified version of step 4 (the forward sequential kernel), without variable-length sequences or initial and final states. The only structural difference from fla is that the state is one $d_k \times B_v$ tensor instead of four hand-written segments, so the same code runs with 128, 256 and 512 dimensions. Only this forward pass was tested.
+
+::: {.callout-tip collapse="true"}
+## Code: the sequential kernel without the $d_k$ limit (pointer arithmetic and type casts omitted)
+```python
+@triton.jit
+def fwd_h_kernel(k, w, u, g, h, v_new, T, H: tl.constexpr, K: tl.constexpr,
+                 V: tl.constexpr, BT: tl.constexpr, BV: tl.constexpr):
+    ...                                                  # program_id picks one head and one slice of the value dimension
+    b_h = tl.zeros([K, BV], dtype=tl.float32)            # state for all of d_k, kept in registers throughout
+    for i_t in range(T // BT):                           # chunks in sequence
+        tl.store(p_h, b_h)                               # save the state at the start of this chunk, needed for the output
+        b_v = tl.load(p_u) - tl.dot(tl.load(p_w), b_h)   # D = U − W S: a sum over all of d_k
+        tl.store(p_v_new, b_v)
+        b_v *= tl.exp2(b_g_last - b_g)[:, None]          # multiply by γ_C / γ_i
+        b_h *= tl.exp2(b_g_last)                         # multiply by γ_C
+        b_h = tl.dot(tl.load(p_k_trans), b_v, b_h)       # S += K̃ᵀ D, with K loaded transposed as [d_k, C]
+```
+:::
+
+For correctness, I compared it with a step-by-step fp32 reference: every configuration has exactly the same relative error as fla. The test shape is batch 4, 8 heads, sequence length 4096, $d_v = 128$ and chunk length 64, sweeping combinations of $B_v$, the number of warps and the number of pipeline stages (see the box below).
+
+| $d_k$ | Best configuration | Registers / spills | Time | fla |
+|---|---|---|---|---|
+| 128 | $B_v = 32$, 4 warps, 4 stages | 96 / 0 | 0.070 ms | 0.080 ms |
+| 256 | $B_v = 32$, 4 warps, 3 stages | 162 / 0 | 0.122 ms | 0.134 ms |
+| 512 | $B_v = 32$, 8 warps, **1 stage** | 189 / 0 | 0.515 ms | Not supported |
+
+: The best configuration of the sequential kernel for each $d_k$ {#tbl-fwdh-best}
+
+At $d_k = 128$ and 256 the simplified version is slightly faster than fla, so writing the state as one tensor costs nothing, and the $d_k = 512$ numbers can be compared fairly. Lifting $d_k$ runs into two walls:
+
+- **Registers: more warps get past it.** With 4 warps the kernel spills (see the table in the previous subsection); with 8 warps it uses 189 registers per thread and no longer spills. But 16 warps is worse: 512 threads share the SM's 65536 registers, so each thread gets at most 128, and the kernel spills again. The state is not the only thing that grows with $d_k$: the $W$ and $K$ loaded for each chunk ($C \times d_k$) grow too.
+- **Shared memory: pipelining no longer fits.** At $d_k = 512$ only 1 pipeline stage fits; 2 stages need at least 296 KB, while the limit is 227 KB. Pipelining matters a lot for this sequential kernel: at $d_k = 128$ ($B_v = 32$, 4 warps), going from 1 to 4 stages cuts the time from 0.199 ms to 0.070 ms, 2.8 times faster; at $d_k = 256$, going from 1 to 3 stages is 2.4 times faster.
+
+The most direct comparison is between two shapes with the same state size: 256K of state per head (batch 1, 8 heads, sequence length 4096). Both do the same amount of computation, each at its fastest configuration:
+
+| Shape | Matching MQAR config | Time |
+|---|---|---|
+| $d_k = 256$, $d_v = 1024$ | G6 | 0.212 ms (fla: 0.199 ms) |
+| $d_k = 512$, $d_v = 512$ | G5 | 0.469 ms |
+
+: Speed at the same state size {#tbl-fwdh-equal-state}
+
+With the same code, $d_k = 512$ is about 2.2 times slower, the same order as the loss from giving up pipelining. I didn't extend fla's 4-segment layout to 8 segments to test it; but pipelining prefetches all the data the next chunk needs, segmented or not, so it would most likely still run out of shared memory.
+
+::: {.callout-note collapse="true"}
+## Concepts: the memory hierarchy, shared memory and pipelining
+GPU memory, from fastest to slowest:
+
+| Memory | Capacity (GH200) | Who can access it |
+|---|---|---|
+| Registers | At most 255 per thread, 256 KB per SM in total | Only that thread |
+| Shared memory (SMEM) | Up to about 227 KB per SM | All threads of the same program |
+| L2 cache | 50 MB | All programs |
+| Device memory (HBM) | 96 GB | All programs |
+
+Shared memory is a small on-chip memory in each SM. "Shared" means shared by the threads of one program; different programs can't see each other's shared memory. In Triton, the compiler manages shared memory: matmul operands and pipeline buffers live there.
+
+**Pipelining** (software pipelining): while computing one chunk, load the next chunk's data from device memory in advance. Even a sequential kernel can do this, because the next chunk's $W$, $K$ and $U$ don't depend on the state and can be loaded early; only the computation has to wait for the previous chunk. Suppose one load and one compute each take one time slot:
+
+```
+1 stage (load, then compute):   L0 C0 L1 C1 L2 C2 L3 C3     → 8 slots
+2 stages (load one chunk ahead): L0 L1 L2 L3
+                                    C0 C1 C2 C3              → 5 slots
+```
+
+In practice loading is much slower than computing, and several loads need to be in flight at once to hide the latency of device memory, which is why 3 or 4 stages are faster still. The **number of stages** (`num_stages` in Triton) is the number of buffers: each extra stage keeps one more copy of the next chunk's $W$ and $K$ in shared memory. At $d_k = 128$, going from 1 to 4 stages raises shared memory use from 24 KB to 153 KB; at $d_k = 512$, each copy of $W$ and $K$ (bf16, $64 \times 512$) takes 64 KB, and a second copy no longer fits.
+:::
+
+### Possible directions
+
+- **Manage shared memory by hand in CUDA / CUTLASS**: keep the master copy of the state in shared memory (an fp32 $512 \times 64$ state is 128 KB, which fits), split $W$ and $K$ along $d_k$ into 64-dimensional segments, stream them in with TMA through a pipeline, and run the tensor cores once per segment, so the registers only need to hold the current segment. Triton can't do this: it can't allocate shared memory explicitly, and it can't use a loop variable to take a slice of a register tensor.
+- **Split $d_k$ across the thread blocks of a cluster** (Hopper's thread block clusters): each thread block owns some of the state's rows, and in every chunk they use distributed shared memory (DSMEM) to add up their partial sums of $W S_{[n]}$. This is the "synchronize at every step" from the main text; clusters make that synchronization feasible and also add parallelism to the sequential kernel. The synchronization has to be written by hand.
+- **Shrink the chunk length to 32**: this halves the $W$ and $K$ buffers, so 2 stages might fit. But the number of sequential steps doubles, the tensor core instructions handle 64 rows at a time and would be half used with chunks of 32, and fla's fused kernel for $\mathbf{L}^{-1}$ only supports chunk length 64, so chunks of 32 would have to take the unfused path. The expected gain is small.
+- **What already works: widen the value.** It runs on the existing kernels, and in the MQAR experiments above it does about as well as $d_k = 512$.
+
+If you know of other directions that might solve this problem, I'd love to discuss them in the comments!
 
 ## References
 
