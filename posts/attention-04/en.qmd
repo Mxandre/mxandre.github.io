@@ -1,0 +1,417 @@
+---
+title: "Making Attention Faster (4): Reading fla's Gated DeltaNet Kernels"
+subtitle: "A data-flow map, and the questions I ran into while reading the code"
+description: "Part 3 derived the chunkwise algorithm for Gated DeltaNet. This post reads its forward and backward Triton kernels in fla: which kernels there are, why they are split this way, how the backward pass is organized, which intermediates are stored and which are recomputed, how exp avoids overflow, and where the time goes on a GH200."
+date: "2026-12-03"
+categories: [attention, linear-attention, triton]
+bibliography: references.bib
+lang: en
+toc-title: "Contents"
+comments:
+  giscus:
+    repo: Mxandre/mxandre.github.io
+    language: en
+---
+
+::: {.callout-note}
+中文版：[阅读中文版](index.qmd)
+
+This is Part 4 of the attention series. [Part 3](../attention-03/en.qmd) derived the chunkwise algorithm for Gated DeltaNet [@yang2025gated], and its [appendix](../attention-03/en.qmd#sec-appendix-fla) used fla's sequential kernel to see where the $d_k \le 256$ limit comes from. This post zooms out to the whole operator: which kernels fla launches in one forward and backward pass, and why each kernel looks the way it does.
+
+If you find anything wrong or inaccurate, please point it out in the comments at the end.
+:::
+
+::: {.callout-tip}
+## How to read this post
+- The notation follows Part 3: the state $S$ is a $d_k \times d_v$ matrix, and the $C$ tokens of a chunk are stacked as rows into $Q, K, V$; $\gamma$ is the cumulative decay within a chunk, and $\Gamma$ is the decay matrix with the causal mask. @tbl-names maps the names in fla's code to this notation.
+- The code is fla [@yang2024fla] at commit [`399504c`](https://github.com/fla-org/flash-linear-attention/tree/399504c60f865e8fb76c949eeb869cab9d3a676d) (2026-11-26). I cite only file and function names, and all code snippets are simplified.
+- This post doesn't walk through the code line by line; it is organized around the questions I ran into while reading it. The collapsible boxes marked "Question" are places where I got stuck myself. If you're interested, try thinking about them before expanding 🙂.
+- All timings come from the same configuration; see the [measurements section](#sec-profile).
+:::
+
+## Why I read the kernels
+
+Part 3's algorithm is just a few formulas. Running it on a GPU takes many more decisions: which steps go into the same kernel, which intermediates are written back to memory, how the backward pass is split, how to keep exp from overflowing. Papers rarely write these decisions down, yet they determine speed and memory use. These are the kind of LLM-infrastructure engineering questions I'm interested in.
+
+What I got most out of reading fla wasn't how any particular line is written, but the reasoning behind these trade-offs. So this post first gives a map, then goes through the questions I ran into while reading the code, one at a time, and how the authors solved them, and finally looks at where the measured time goes.
+
+## Names in the code
+
+fla's entry point for Gated DeltaNet is `chunk_gated_delta_rule`, a custom `torch.autograd.Function` whose forward and backward call `chunk_gated_delta_rule_fwd` and `chunk_gated_delta_rule_bwd` (both in `fla/ops/gated_delta_rule/chunk.py`), which launch the Triton [@tillet2019triton] kernels in turn. The variable names in the code map to this series' notation as follows:
+
+| fla code | Notation in this series | Notes |
+|---|---|---|
+| `BT` | $C$ | Chunk length, 64 by default |
+| `K`, `V` | $d_k$, $d_v$ | Key and value dimensions |
+| `H`, `HV` | — | Number of qk heads and of value heads; see GVA below |
+| `g` | $\log_2 \gamma$ | The gate is first accumulated within the chunk, then converted to a base-2 logarithm |
+| `A` | $\mathbf{L}^{-1}$ | Part 3's $T = \mathbf{L}^{-1}\mathrm{diag}(\beta)$ is `A` times $\beta$ |
+| `w`, `u` | $W$, $U$ | $W = A\,(\beta \odot \gamma \odot K)$, $U = A\,(\beta \odot V)$ |
+| `h` | $S_{[n]}$ | The state at the **start** of each chunk, one copy per chunk |
+| `v_new` | $D$ | The correction $D = U - W S_{[n]}$ |
+| `scale` | $s$ | $1/\sqrt{d_k}$, applied to $q$ |
+
+: Names in fla's code {#tbl-names}
+
+**GVA** In models like Qwen3-Next, the number of value heads is a multiple of the number of qk heads (16 qk heads, 32 value heads), and several value heads share one set of $q, k$. fla calls this GVA (grouped value attention); kernels use `i_h // (HV // H)` to find the qk head of value head `i_h`. The measurements in this post use this configuration.
+
+## The map: which kernels one forward and backward pass goes through {#sec-map}
+
+::: {#fig-dataflow}
+{{< include _fig-dataflow.en.qmd >}}
+
+The kernels of one forward and backward pass, in execution order; the numbers are each kernel's measured time on a GH200 (configuration in the [measurements section](#sec-profile)). Orange kernels loop sequentially along the chunks; in the other kernels, each program handles one chunk of one head, and all chunks run at once. Filled circles mark tensors the forward pass stores for the backward pass; open circles mark tensors that are not stored and are recomputed in the backward pass.
+:::
+
+@tbl-kernels lists what each kernel computes and its grid (how many programs it launches and what each program handles). $N_T = T / C$ is the number of chunks, and $N_V = d_v / B_v$, $N_K = d_k / B_k$ are the numbers of tiles the value and key dimensions are split into. The table uses short names; the full function names are `chunk_gated_delta_rule_fwd_kkt_solve_kernel`, `recompute_w_u_fwd`, `chunk_gated_delta_rule_fwd_h`, `chunk_fwd_o`, `chunk_bwd_dv_local`, `chunk_gated_delta_rule_bwd_dhu`, `chunk_bwd_dqkwg` and `prepare_wy_repr_bwd`, under `fla/ops/common/` and `fla/ops/gated_delta_rule/`.
+
+| kernel | What it computes | grid | Time (µs) |
+|---|---|---|---|
+| **Forward** | | | |
+| Preprocessing | Normalize $q, k$; cumulative gate; $\beta$ | | 89 |
+| `kkt_solve` | $\mathbf{L}$ and $A = \mathbf{L}^{-1}$ | $(N_T,\ BH_V)$ | 212 |
+| `recompute_w_u` | $W$, $U$ | $(N_T,\ BH_V)$ | 164 |
+| `fwd_h` ⟳ | Per chunk: $D$, $S_{[n+1]}$; stores $h$ | $(N_V B H_V)$ | 234 |
+| `chunk_fwd_o` | $O$ | $(N_V N_T,\ BH_V)$ | 268 |
+| **Backward** | | | |
+| Recompute ⟳ | Recompute $W, U, h, D$ | Same as above | 394 |
+| `dv_local` | Intra-chunk part of $dD$ | $(N_T,\ BH_V)$ | 131 |
+| `bwd_dhu` ⟳ | Per chunk, backward: $dS$, $dD$ | $(N_V B H_V)$ | 436 |
+| `dqkwg` | $dQ, dK, dW, dg$ | $(N_K N_T,\ BH_V)$ | 1037 |
+| `wy_bwd` | $dK, dV, d\beta, dg$ through $A$ | $(N_T,\ BH_V)$ | 524 |
+| Epilogue | GVA sums, gradient accumulation, backward of the gate and l2norm, etc. | | 641 |
+
+: The kernels of one forward and backward pass. ⟳ means each program loops sequentially over all $N_T$ chunks; the kkt row includes 21 µs for zeroing $A$ {#tbl-kernels}
+
+The table already shows two things:
+
+- **There are only two sequential kernels**: `fwd_h` in the forward pass and `bwd_dhu` in the backward pass (`fwd_h` runs once more in the backward pass). Their grids have no $N_T$, so each program loops along the chunks itself; every other kernel uses one program per chunk.
+- **Most of the time is in the backward pass** (about 3.16 ms, versus about 0.97 ms forward), and the slowest single kernel is the parallel `dqkwg`, not a sequential one.
+
+## Forward: why these kernels {#sec-fwd}
+
+### The sequential kernel does only what must be sequential
+
+Of the three steps in Part 3's algorithm, only step 2 has to go chunk by chunk:
+
+$$
+D = U - W S_{[n]}, \qquad S_{[n+1]} = \gamma_C\, S_{[n]} + \tilde K^\top D, \qquad \tilde K = (\gamma_C / \gamma) \odot K .
+$$
+
+Let $P = QK^\top \odot \Gamma$: the $C \times C$ intra-chunk attention matrix, with decay and the causal mask, without $s$. The output $O_{[n]} = s\,(\gamma \odot Q)\, S_{[n]} + s\,P D$ depends only on $S_{[n]}$ and $D$, so it could easily be computed in the same loop. `fwd_h` doesn't do that: it writes the state at the **start** of each chunk back to memory (`h`, one copy per chunk), and the loop computes only $D$ and the next chunk's state; the output is left to `chunk_fwd_o`, which runs fully in parallel.
+
+As I understand it, there are two reasons:
+
+- **Parallelism.** The sequential kernel's grid is $N_V \cdot B \cdot H_V$, only a few hundred programs in this configuration (a GH200 has 132 SMs), and each program walks through 64 chunks in order. `chunk_fwd_o`'s grid has an extra $N_T$, and each program computes a single chunk.
+- **The critical path.** The output needs the intra-chunk $C \times C$ matrix $P$. Inside the sequential loop, that is one more matmul per chunk, and every extra step in the sequential loop is one more step the whole sequence has to wait for.
+
+The cost is memory bandwidth: `h` is 256 MiB in this configuration; `fwd_h` writes it once and `chunk_fwd_o` reads it once, about 134 µs in total at 4 TB/s. This trades bandwidth for parallelism. And the backward pass needs the state at the start of each chunk anyway (as we'll see below), so storing snapshots also lets the backward pass reuse the same code.
+
+### A kernel boundary is a global synchronization
+
+[The concept box in Part 3's appendix](../attention-03/en.qmd#sec-appendix-fla) mentioned that programs within the same kernel can't synchronize with each other. To compute chunk $n$, `chunk_fwd_o` needs the $S_{[n]}$ that `fwd_h` wrote at step $n$, and the two are not in the same program; the simplest way to synchronize is to wait for the previous kernel to finish entirely. The same holds in the backward pass: `dqkwg` needs the state gradients written by `bwd_dhu`.
+
+Conversely, steps with no cross-program dependency can in principle go into one kernel. fla does fuse building $\mathbf{L}$ and inverting it into one kernel (`chunk_gated_delta_rule_fwd_kkt_solve_kernel`), but $W$ and $U$ still come from a separate `recompute_w_u_fwd`, even though the two grids are identical. Judging from the backward code, the reason is **reuse**: the backward pass doesn't store $W$ and $U$; it recomputes them by calling the same `recompute_w_u_fwd` with the stored $A$ (162 µs), without redoing the inversion (212 µs).
+
+::: {.callout-note collapse="true"}
+## Question: when does fla use the fused kkt + inverse kernel?
+It computes $\mathbf{L}$ and $\mathbf{L}^{-1}$ for a whole chunk (64 tokens) in one program: it splits the 64 × 64 matrix into 16 × 16 blocks, loops over $d_k$ to accumulate the diagonal and lower-triangular blocks, and then does forward substitution in registers. A comment in the source says this kernel keeps ten 16 × 16 fp32 accumulators alive through the whole $d_k$ loop, which fits on NVIDIA GPUs but spills on Intel GPUs, so on Intel it uses the two unfused kernels (`chunk_scaled_dot_kkt_fwd` and `solve_tril`) instead, which turn out 2.3 to 3.0 times faster there. Also, the fused version is used only when the chunk length is 64.
+:::
+
+::: {.callout-note collapse="true"}
+## Question: does fla still split it this way?
+No. This post reads `399504c`; after that, fla fused $W$ and $U$ into the forward pass in [#1932](https://github.com/fla-org/flash-linear-attention/pull/1932) (2026-12-02). With a chunk length of 64 (except on Intel), the forward pass now has two kernels:
+
+- `chunk_gated_delta_rule_fwd_kernel_intra_sub_chunk` computes the two 32 × 32 diagonal blocks of $\mathbf{L}^{-1}$;
+- `chunk_gated_delta_rule_fwd_kernel_inter_solve` fills in the bottom-left 32 × 32 block, writes $A$, and then computes $W$ and $U$ in the same program from the $A$ already in registers, without reading $A$ back from memory.
+
+The backward pass is unchanged: it still recomputes $W$ and $U$ from the stored $A$ with the separate kernel (now renamed `chunk_gated_delta_rule_fwd_wy`). So "reuse" explains why the separate $W$, $U$ kernel is still around, not why the forward pass couldn't fuse it. The cost is two implementations of the same computation that must agree numerically: #1932 includes a commit just to make the fused version's scaling order match `recompute_w_u_fwd`.
+
+KDA added the same fusion in [#1947](https://github.com/fla-org/flash-linear-attention/pull/1947) (2026-12-03), but enables it only under conditions such as a small number of chunks and $d_k \le 128$; otherwise it uses the split kernels. With `safe_gate` on, $d_k \le 64$, and even fewer chunks, it goes further and puts the gate cumulative sum, building $\mathbf{L}$, the inversion, and $W$, $U$ all in one kernel.
+:::
+
+## Where the backward pass starts {#sec-bwd}
+
+Part 3 only derived the forward pass. Before reading the backward pass, I asked myself which quantities pass from chunk to chunk. In the forward pass, only the state $S$ crosses chunks, so in the backward pass only its gradient $dS$ has to be passed back chunk by chunk; every other gradient can be computed within each chunk on its own.
+
+Writing out one chunk's forward pass in full ($s$ is `scale`, $P = QK^\top \odot \Gamma$):
+
+$$
+\begin{aligned}
+D &= U - W S_{[n]}, \\
+O_{[n]} &= s\,(\gamma \odot Q)\, S_{[n]} + s\,P D, \\
+S_{[n+1]} &= \gamma_C\, S_{[n]} + \tilde K^\top D .
+\end{aligned}
+$$
+
+Given $dO_{[n]}$ and the $dS_{[n+1]}$ passed back from the next chunk, the chain rule gives:
+
+$$
+\begin{aligned}
+dD &= \tilde K\, dS_{[n+1]} + s\,P^\top dO_{[n]}, \\
+dS_{[n]} &= \gamma_C\, dS_{[n+1]} + s\,(\gamma \odot Q)^\top dO_{[n]} - W^\top dD .
+\end{aligned}
+$$ {#eq-bwd-state}
+
+$D$ appears in the output and in the next chunk's state, so $dD$ has two terms; $S_{[n]}$ appears in three places (decayed directly into the next chunk, read by the output, and used to compute $D$), so $dS_{[n]}$ has three terms.
+
+In terms of kernels: the second term of $dD$ doesn't depend on $dS$, so the parallel `chunk_bwd_dv_local` computes it first; the rest is done in `bwd_dhu`, looping backward from the last chunk. In the code, $dD$ is called `dv2` and $dS$ is called `dh`.
+
+### The dense transition matrix never appears
+
+Substituting $D$, the forward state passing is $S_{[n+1]} = (\gamma_C I - \tilde K^\top W)\, S_{[n]} + \tilde K^\top U$. The bracket is a dense $d_k \times d_k$ matrix; call it $\mathcal{T}_n$. The backward pass multiplies by its transpose: $\mathcal{T}_n^\top dS_{[n+1]} = \gamma_C\, dS_{[n+1]} - W^\top (\tilde K\, dS_{[n+1]})$.
+
+@eq-bwd-state computes exactly that: first $\tilde K\, dS_{[n+1]}$ ($C \times d_v$, already part of $dD$), then a left multiplication by $W^\top$. The $d_k \times d_k$ matrix is never built, and every step is a matmul with inner dimension $C$ or $d_k$. This is what the WY representation [@yang2024parallelizing] buys in the backward pass: neither the forward nor the backward pass has to compute the dense product.
+
+### How `h` and `dh` line up
+
+In `bwd_dhu`'s loop, each chunk first stores the $dS$ it holds, then updates it. So the indices of the two snapshots are offset:
+
+- `h[n]` $= S_{[n]}$: the state chunk $n$ **reads**;
+- `dh[n]` $= dS_{[n+1]}$: the gradient of the state chunk $n$ **writes**.
+
+With this offset, when later kernels compute chunk $n$'s gradients, the same index $n$ gives them both things they need: $dQ$ and $dW$ need $S_{[n]}$, and the state path of $dK$ needs $dS_{[n+1]}$ (see the next section).
+
+The $dS$ at the start of the loop is the gradient of the final state, `dht`: if the final state is used later (for example, to continue generating at inference time, or in context parallelism, where the sequence is split across several GPUs), it has a gradient; otherwise it is 0. The $dS_{[0]}$ left at the end of the loop is the gradient of the initial state, `dh0`.
+
+Also, @eq-bwd-state doesn't contain $S$ itself. So `bwd_dhu` takes `q`, `k`, `w`, `g`, `do` and `dv` as arguments, but not `h`: passing the state gradient back doesn't need the state.
+
+::: {.callout-note collapse="true"}
+## Question: why does the intra-chunk part of $dD$ get its own kernel?
+`bwd_dhu`'s loop reads $q$ and $k$ anyway, so it looks like it could compute $s\,P^\top dO$ along the way. As I understand it, there are two reasons:
+
+- It needs the intra-chunk $C \times C$ matrix $P$; inside the sequential loop, that is one more matmul on the critical path.
+- `bwd_dhu`'s grid splits $d_v$ into $N_V$ tiles, while the $QK^\top$ in $P$ sums over the whole $d_k$ and doesn't depend on $d_v$; inside `bwd_dhu`, each of the $N_V$ programs would compute it again.
+
+The separate `chunk_bwd_dv_local` runs $N_T \cdot B \cdot H_V$ programs at once and takes only 131 µs, and `bwd_dhu`'s loop just adds its result. This is the same idea as moving the output out of `fwd_h` in the forward pass.
+:::
+
+::: {.callout-note collapse="true"}
+## Question: `bwd_dhu` already has $dS$; why not compute $dQ$ and $dK$ there too?
+The state path of $dK$ is $D\, dS_{[n+1]}^\top$, which sums over $d_v$; the $dO\, S_{[n]}^\top$ term in $dQ$ also sums over $d_v$, and it needs $S_{[n]}$. Each program of `bwd_dhu` holds only one tile of $d_v$, so the sum would cross programs; and `bwd_dhu` doesn't read `h`. So these gradients are left to the next kernel, covered in the next section.
+:::
+
+## Which kernel computes a gradient {#sec-who}
+
+Both questions above come down to one rule: **the dimension a gradient sums over decides which kernel can compute it**. Every program of that kernel must hold the whole of that dimension.
+
+| Gradient | Formula | Sums over | Computed in |
+|---|---|---|---|
+| $dD$ (`dv2`) | $\tilde K\, dS_{[n+1]} + \cdots$ | $d_k$ | `bwd_dhu`: all of $d_k$ in one program, split along $d_v$ |
+| $dQ$ | $s\,\gamma \odot (dO\, S_{[n]}^\top) + (dP \odot \Gamma)\, K$ | $d_v$, $C$ | `dqkwg`: the program loops over $d_v$ |
+| $dK$ | $(\gamma_C / \gamma) \odot (D\, dS_{[n+1]}^\top) + (dP \odot \Gamma)^\top Q$ | $d_v$, $C$ | `dqkwg` |
+| $dW$ | $-dD\, S_{[n]}^\top$ | $d_v$ | `dqkwg` |
+| $dK, dV, d\beta$ through $A$ | See below | $d_k$, $d_v$, then $C \times C$ | `prepare_wy_repr_bwd`: loops over $d_k$ first, then $d_v$ |
+
+: Which dimension each gradient sums over, and which kernel computes it. $dP = s\, dO\, D^\top$ is the gradient of $P$; since $P = QK^\top \odot \Gamma$, $dP \odot \Gamma$ is the gradient of $QK^\top$ {#tbl-reduce}
+
+`dqkwg` is named after its outputs: $dq$, $dk$, $dw$, $dg$. Its grid is $(N_K \cdot N_T,\ B \cdot H_V)$, with no $N_V$; each program handles one chunk of one value head, loops over $d_v$ inside, and accumulates four quantities at once:
+
+```python
+for i_v in range(tl.cdiv(V, BV)):
+    # load this d_v tile of D, dO, dD, S, dS (pointers omitted)
+    b_ds = tl.dot(b_do, tl.trans(b_v), b_ds)   # dO D^T; times s, this is dP
+    b_dq = tl.dot(b_do, b_h, b_dq)             # dO S^T
+    b_dk = tl.dot(b_v, b_dh, b_dk)             # D dS^T
+    b_dw = tl.dot(b_dv, b_h, b_dw)             # dD S^T
+```
+
+`b_v` is $D$ (that is, `v_new`), and `b_dv` is $dD$. After the loop, each is multiplied by its decay and the intra-chunk part is added: the $C \times C$ `b_ds` is multiplied by $s$ and $\Gamma$ to become $dP \odot \Gamma$, and then by $K$ or $Q$.
+
+**When a dimension is split, use partial sums.** If $d_k$ is also split into $N_K$ tiles, then $dg$, which sums over $d_k$, can only be written out once per tile, with shape $[N_K, \dots]$, and summed back in Python with `dg.sum(0)`. On Hopper with $d_k = 128$, $B_k = 128$ and $N_K = 1$, so this step does nothing. GVA is the same story: each program handles a single value head, so the $dq$ and $dk$ it computes have shape $[B, T, H_V, d_k]$, and the value heads that share a qk head have to be summed: `dq.view(B, T, H, HV // H, K).sum(3)`.
+
+**Two kernels each compute part of $dK$.** `dqkwg` computes the part through the output and the state; $K$ also affects the result through $W$ and $\mathbf{L}$, and that part is computed in `prepare_wy_repr_bwd`. At the end comes `dk.add_(dk2)`; the same goes for $dg$.
+
+### The WY part: find $dA$ first, then go through the inverse
+
+`prepare_wy_repr_bwd` takes $dW$ (from `dqkwg`) and $dU = dD$ (from `bwd_dhu`). From $W = A\,(\beta \odot \gamma \odot K)$ and $U = A\,(\beta \odot V)$:
+
+$$
+dA = dW\,(\beta \odot \gamma \odot K)^\top + dU\,(\beta \odot V)^\top, \qquad
+d\mathbf{L} = -\,A^\top\, dA\, A^\top \ \text{(strictly lower triangle only)}.
+$$
+
+$\mathbf{L}$ has ones on its diagonal and zeros above it; only the strictly lower triangle, $\beta_i \Gamma_{ij}\, k_i^\top k_j$, depends on the inputs, so only that part is kept. $dK$ and $d\beta$ then follow from $d\mathbf{L}$.
+
+::: {.callout-note collapse="true"}
+## Derivation: why $-A^\top dA\, A^\top$
+$A = \mathbf{L}^{-1}$. Differentiating $A \mathbf{L} = I$ gives $\delta A\, \mathbf{L} + A\, \delta \mathbf{L} = 0$, so $\delta A = -A\, \delta \mathbf{L}\, A$. The change in the loss is
+
+$$
+\langle dA, \delta A \rangle = -\langle dA, A\, \delta\mathbf{L}\, A \rangle = -\langle A^\top dA\, A^\top, \delta \mathbf{L} \rangle ,
+$$
+
+where $\langle X, Y \rangle = \sum_{ij} X_{ij} Y_{ij}$, and the last step uses $\langle X, AYB \rangle = \langle A^\top X B^\top, Y \rangle$. So $d\mathbf{L} = -A^\top dA\, A^\top$. In the code, `b_A` is already transposed when it is loaded, so `tl.dot(b_dA, b_A)` and the following `tl.dot(b_A, b_dA)` multiply by $A^\top$ on the right and on the left, respectively.
+:::
+
+### The gate gradient: the scaled input times its gradient
+
+The code for $dg$:
+
+```python
+b_dg = tl.sum(b_dq * b_q, axis=1) - tl.sum(b_dk * b_k, axis=1)
+b_dg = tl.where(o_t < last, b_dg, b_dg + b_dg_last)   # only the last row adds dg_last
+```
+
+Behind it is a simple rule: if $y = x\, e^{a}$, then
+
+$$
+\frac{\partial \mathcal{L}}{\partial a} = dy \cdot y = x \cdot dx, \qquad dx = \frac{\partial \mathcal{L}}{\partial x} = dy \cdot e^{a} .
+$$
+
+In words, **the gradient of a gate = the input it scales × that input's gradient**, as long as that gradient already includes the gate's factor.
+
+Applying this rule everywhere $\gamma$ appears (with $a_i = \log \gamma_i$, and $dq_i$, $dk_i$ the total gradients over both paths):
+
+- $q_i$ appears in two places: it is multiplied by $\gamma_i$ when reading the old state, and by $\Gamma_{ij} = \gamma_i / \gamma_j$ in intra-chunk attention. $a_i$ has a plus sign in both, so together they give $+\,q_i \cdot dq_i$.
+- $k_j$ also appears in two places: it is divided by $\gamma_j$ in intra-chunk attention, and multiplied by $\gamma_C / \gamma_j$ when written into the next chunk's state. $a_j$ has a minus sign in both, so together they give $-\,k_j \cdot dk_j$.
+- $a_C$ also appears with a plus sign in the numerator of $\gamma_C / \gamma_j$ and in the old state's decay $\gamma_C S_{[n]}$. These two terms are added to the last row only: $\sum_j k_j \cdot dk_j^{\text{state}} + \gamma_C \langle S_{[n]}, dS_{[n+1]} \rangle$, which is `b_dg_last` in the code.
+
+The WY side works the same way: $\Gamma$ appears in $\mathbf{L}$, and each position $(i, j)$ adds its "gradient × value" to row $i$ and subtracts it from row $j$. Hence the line `tl.sum(b_AdA, axis=1) - tl.sum(b_AdA, axis=0)` in `prepare_wy_repr_bwd`: "rows minus columns". The $\gamma$ in $W$ contributes one more term. (I know this part may feel a bit abstract, but use your imagination :) )
+
+These $dg$ are taken with respect to the **within-chunk cumulative** $\log \gamma$. Each token's own gate contributes to the cumulative values of all later tokens in the same chunk, so a reverse cumulative sum within the chunk (from back to front) is still needed at the end. fla puts it in a separate kernel, `chunk_local_cumsum(..., reverse=True)`; a code comment says this works around a Triton compiler issue. Finally, the gate itself is $-e^{A_{\log}} \cdot \mathrm{softplus}(x + b)$, and `gdn_gate_bwd` uses the derivative of softplus, the sigmoid, to get the gradients of $x$, $A_{\log}$ and $b$.
+
+## What to store, what to recompute {#sec-memory}
+
+Which intermediates are kept from the forward pass for the backward pass? @tbl-memory lists them for one layer in this configuration.
+
+| Tensor | Shape | Size | After the forward pass |
+|---|---|---|---|
+| Normalized $q$, $k$ | $B \times T \times H \times d_k$, one each | 64 + 64 MiB | Stored |
+| $A = \mathbf{L}^{-1}$ | $B \times T \times H_V \times C$ | 64 MiB | Stored |
+| Normalization factors, $g$, $\beta$ | | 6 MiB | Stored |
+| $h$ (state at the start of each chunk) | $B \times N_T \times H_V \times d_k \times d_v$ | 256 MiB | Recomputed |
+| $D$ (`v_new`) | $B \times T \times H_V \times d_v$ | 128 MiB | Recomputed |
+| $W$, $U$ | $B \times T \times H_V \times d_k$ ($d_v$) | 128 + 128 MiB | Recomputed |
+
+: Intermediates of one layer (bf16; configuration in the [measurements section](#sec-profile)) {#tbl-memory}
+
+The forward pass newly allocates 198 MiB that is kept for the backward pass (inputs such as $v$ already exist and aren't counted); the 640 MiB that is not stored takes 394 µs to recompute in the backward pass. For a 24-layer model, storing everything would take about 15 GiB more.
+
+Why store $A$ but recompute $h$? Compare how much time each MiB of saved memory costs:
+
+- Recomputing $h$, $D$, $W$, $U$: 394 µs saves 640 MiB, about 0.6 µs / MiB;
+- Recomputing $A$: 212 µs saves 64 MiB, about 3.3 µs / MiB.
+
+$A$ has only $C \times C$ numbers per chunk, that is $C = 64$ per token, so it is cheap to store; but recomputing it takes forward substitution, which is expensive. $h$ has $d_k d_v / C = 256$ numbers per token, so it is expensive to store, while recomputing it is just a loop of matmuls. Store what is small but expensive, recompute what is large but cheap: FlashAttention recomputing the attention matrix in the backward pass [@dao2022flashattention] and, more generally, gradient checkpointing [@chen2016training] follow the same idea.
+
+PyTorch's memory snapshot shows a forward peak of 966 MiB and a backward peak of 1932 MiB in this configuration. The backward peak is at the GVA sum at the end of `prepare_wy_repr_bwd`: at that point the per-value-head gradients and their sum are in memory at the same time.
+
+Of the 198 MiB stored, the normalized $q$ and $k$ take 65%. The l2norm backward needs the normalized vectors and the normalization factors, so they are stored. If the outer computation graph already keeps the unnormalized $q$ and $k$, one could store only the factors and normalize again in the backward pass (this is one possible approach I came up with).
+
+## Keeping exp from overflowing {#sec-exp}
+
+Part 3's section ["Computing $\Gamma$ safely"](../attention-03/en.qmd#computing-gamma-safely) explained the principle: don't split the decay across $q$ and $k$ ($1/\gamma_i$ overflows); compute the plain $QK^\top$ first, then multiply by the $C \times C$ matrix $\Gamma$. Reading the code, I found three more details.
+
+**Base 2.** `g` stores $\log_2 \gamma$, and every decay is turned back into a factor with `exp2`. Of the three kinds of factors, $\gamma_i = 2^{g_i}$ and $\gamma_C / \gamma_i = 2^{g_C - g_i}$ both have exponents of at most 0 and are multiplied in directly; only $\Gamma_{ij} = 2^{g_i - g_j}$ requires $i \ge j$.
+
+**Compute exp over the whole matrix, then pick with `where`.** fla doesn't "compute only the lower triangle": it computes `exp2(g_i - g_j)` over the whole $C \times C$ matrix, where the upper triangle has positive exponents and may overflow to inf, and then replaces those entries with 0 using `tl.where`:
+
+```python
+b_ds = tl.where(m_A, b_ds * exp2(b_g[:, None] - b_g[None, :]), 0) * scale
+```
+
+`where` is required here; multiplying by a 0/1 mask won't do. The upper triangle may already be inf, and inf × 0 = NaN. `where` only selects, so it doesn't matter whether the discarded side is inf. Does it really overflow? Take a per-token gate of $\alpha = e^{-2}$: its base-2 logarithm is about $-2.9$, which accumulates to about $-185$ over a 64-token chunk, and $2^{185}$ is far beyond fp32's maximum (about $2^{128}$).
+
+**Where did $\ln 2$ go?** The forward pass multiplies the accumulated gate by $1 / \ln 2$ (`RCP_LN2` in the code) to switch to base 2. In principle $\frac{d}{dg} 2^{g} = \ln 2 \cdot 2^{g}$, so every backward kernel should multiply by $\ln 2$; but $g$ is the accumulated gate times $1/\ln 2$, so when the chain rule reaches that step it multiplies by $1/\ln 2$. The two cancel exactly, which is why no $\ln 2$ appears in any backward kernel.
+
+The scalar gate makes all of this cheap: $\Gamma$ is just a $C \times C$ matrix, multiplied in after `tl.dot` finishes. With a per-dimension gate, $\Gamma$ becomes $C \times C \times d_k$ and can no longer be applied after the matmul. That is exactly the problem the next post's KDA has to solve.
+
+## When a barrier is needed {#sec-barrier}
+
+Reading `prepare_wy_repr_bwd`, I saw a `tl.debug_barrier()` between the loops and didn't understand at first why it was there. The simplified structure is:
+
+```python
+for i_k in range(tl.cdiv(K, BK)):      # first pass: the part of dk through W; accumulate dA
+    ...
+    tl.store(p_dk, b_dk)               # write it to memory first
+for i_v in range(tl.cdiv(V, BV)):      # the part through U: dv, dβ; keep accumulating dA
+    ...
+b_dA = ...                             # dL = -A^T dA A^T, needs both loops above to finish
+tl.debug_barrier()
+for i_k in range(tl.cdiv(K, BK)):      # second pass: the part of dk through L
+    ...
+    b_dk += tl.load(p_dk)              # read back what the first pass wrote, and add
+    tl.store(p_dk, b_dk)
+```
+
+$dK$ has two parts: the part through $W$ is available in the first loop; the part through $\mathbf{L}$ needs $d\mathbf{L}$, which has to wait until both the $d_k$ and the $d_v$ loops finish. The first pass's results have to survive until the second pass, but Triton can't keep "one register tensor per $d_k$ tile" in a list and index it with the loop variable (the same limitation that forces `b_h1` to `b_h4` to be written out by hand in Part 3's appendix), so they are written back to memory and read back in the second pass.
+
+The catch is that a tensor's elements are distributed over the program's threads according to a layout, and the layouts at write time and at read time aren't necessarily the same: an element written by thread A in the first pass may be read by thread B in the second. If B runs ahead of A, it reads a stale value. **`tl.debug_barrier()` makes every thread in the program reach this point before any of them continues, like CUDA's `__syncthreads()`, and makes earlier writes visible to the other threads of the same program.**
+
+So in Triton, **when a program reads back data it wrote to global memory itself, you have to add a barrier by hand**. Shared memory is not a concern: the compiler manages it and inserts the synchronization it needs.
+
+`dqkwg` also has a `tl.debug_barrier()`, but it doesn't read back its own writes around it, and I couldn't find the reason for it. KDA's corresponding kernel has one too; I'll cover it in the next post.
+
+## Measurements: where the time goes {#sec-profile}
+
+Configuration: one GH200 (96 GB HBM3, 4 TB/s bandwidth), Triton 3.9.0, fla commit `399504c`, Triton backend. $B = 4$, $T = 4096$, 16 qk heads, 32 value heads, $d_k = d_v = 128$, $C = 64$, bf16. I recorded one forward and backward pass with `torch.profiler` and summed the GPU time by kernel name.
+
+| Part | kernel | Time (µs) | Share |
+|---|---|---|---|
+| Forward | Preprocessing (l2norm, gate, $\beta$) | 89 | 2.2% |
+| | kkt + inverse (incl. 21 for zeroing) | 212 | 5.1% |
+| | `recompute_w_u` | 164 | 4.0% |
+| | `fwd_h` ⟳ | 234 | 5.7% |
+| | `chunk_fwd_o` | 268 | 6.5% |
+| Backward | Recompute: `recompute_w_u` + `fwd_h` ⟳ | 394 | 9.5% |
+| | `dv_local` | 131 | 3.2% |
+| | `bwd_dhu` ⟳ | 436 | 10.6% |
+| | `dqkwg` | 1037 | 25.1% |
+| | `prepare_wy_repr_bwd` | 524 | 12.7% |
+| | GVA sums (3) | 425 | 10.3% |
+| | Other (l2norm backward 112, `dk.add_` 52, etc.) | 216 | 5.2% |
+| Total | | 4131 | 100% |
+
+: Kernel times for one forward and backward pass (⟳ marks sequential kernels) {#tbl-profile}
+
+The kernel times add up to 97% (forward only, measured at 0.99 ms) to 99% (forward and backward, measured at 4.16 ms) of the measured time, so kernel launch overhead is negligible.
+
+### The sequential part is only 22%
+
+The three sequential passes (forward, recompute, backward) take 901 µs in total. In this configuration, the sequential kernels' grid is $N_V \cdot B \cdot H_V$; with $B_v$ at 32 or 64, that is 256 or 512 programs, more than the number of SMs (132). CUDA doesn't guarantee that programs are spread evenly over the SMs, and one SM can run several programs at once; in practice the scheduler usually spreads programs out first, so most SMs get one to a few, though the load isn't perfectly even. With a smaller batch or fewer heads, the sequential kernels have fewer programs than SMs, so some SMs must sit idle, and this share should go up.
+
+### The slowest kernel, `dqkwg`, uses only 39% of the bandwidth
+
+`dqkwg` alone takes 25%. I use the roofline model [@williams2009roofline] to estimate its lower bound. Per program (one chunk, one value head):
+
+- Reads: $q, k, D, dO, dD$, each $64 \times 128$, $5 \times 16$ KiB in total; $S, dS$, each $128 \times 128$, $2 \times 32$ KiB in total;
+- Writes: $dq, dk, dw$, $3 \times 16$ KiB in total;
+- 192 KiB altogether; the compute is 6 matmuls, about 9.4 MFLOP.
+
+The arithmetic intensity is about 48 FLOP/B, far below the GH200's ridge point (989 TFLOPS / 4 TB/s ≈ 247 FLOP/B), so the kernel is bandwidth-bound. In total the kernel moves about 1.5 GiB, which takes at least 400 µs at 4 TB/s; it actually takes 1037 µs, so it uses only about 39% of the bandwidth.
+
+::: {.callout-note collapse="true"}
+## Concept: the roofline model
+A kernel's time is at least the larger of two lower bounds:
+
+- The compute bound: FLOPs ÷ peak throughput (about 989 TFLOPS in bf16 on a GH200);
+- The memory bound: bytes moved ÷ memory bandwidth (4 TB/s).
+
+Their ratio, FLOPs ÷ bytes, is called the **arithmetic intensity**. Below 989 / 4 ≈ 247 FLOP/B, moving data takes longer than computing, and the kernel is bandwidth-bound; above it, the kernel is compute-bound. Most linear attention kernels are small matmuls of size $C \times d$ with low arithmetic intensity, so they are usually bandwidth-bound.
+:::
+
+### The GVA sums take 10%
+
+fla's kernels are all organized by value head: each program handles a single value head, so $dq$ and $dk$ are first computed once per value head (32 copies), with shape $[B, T, H_V, d_k]$, and then the two copies that share a qk head are added (see ["Which kernel computes a gradient"](#sec-who)). There are three such sums ($dq$ and $dk$ at the end of `chunk_bwd_dqkwg`, and $dk$ at the end of `prepare_wy_repr_bwd`), 425 µs in total, 10% of the forward and backward pass.
+
+## Summary
+
+Having read fla's Gated DeltaNet, here are a few lessons on kernel design that may be useful to others:
+
+- **A sequential kernel should do only what must be sequential.** Write out the state at the start of each chunk, and the output and most gradients can be computed in parallel.
+- **A kernel boundary is a global synchronization.** Dependencies across programs are resolved by splitting the work into two kernels.
+- **The dimension a gradient sums over decides which kernel computes it.** When that dimension is split, write partial sums first, then add them up.
+- **Store what is small but expensive, recompute what is large but cheap**: in GDN, for example, $A$ is stored, and $h$, $D$, $W$, $U$ are recomputed.
+- **Keep exp in the base-2 log domain**, so every factor is at most 1; positions that would exceed 1 are discarded with `where`, not multiplied by a mask.
+- **A manual barrier is needed only when a program reads back data it wrote to global memory itself.**
+- **Measurements**: most of the time goes not to the sequential kernels but to `dqkwg`, which leaves bandwidth unused, and to the GVA sums.
+
+## Next: KDA
+
+Kimi Linear's KDA [@kimi2025linear] replaces Gated DeltaNet's scalar gate with a per-dimension gate. Many of the techniques in this post have to change for KDA: $\Gamma$ becomes $C \times C \times d_k$ and can't be applied after the matmul, so it needs secondary chunking like GLA; building $\mathbf{L}$ and computing the output need two different $C \times C$ matrices, and both are stored; in the backward pass, `dqkwg` and the WY backward are merged into one kernel, so $dW$ no longer has to be written back to memory. While reading fla, I also studied the corresponding kernels, which I'll share in the next post.
+
+## References
+
+::: {#refs}
+:::

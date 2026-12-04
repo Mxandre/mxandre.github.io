@@ -1,0 +1,412 @@
+---
+title: "让 Attention 更快（4）：读 fla 的 Gated DeltaNet kernel"
+subtitle: "一张数据流图，和读代码时遇到的几个问题"
+description: "第 3 篇推出了 Gated DeltaNet 的分块算法。这一篇读 fla 里它的前向和反向 Triton kernel：一共有哪些 kernel，为什么这样拆，反向怎样组织，哪些中间结果存下来、哪些重算，exp 怎样不溢出，以及在 GH200 上实测的时间都花在了哪里。"
+date: "2026-12-03"
+categories: [attention, linear-attention, triton]
+bibliography: references.bib
+---
+
+::: {.callout-note}
+English version: [Read in English](en.qmd)
+
+这是 Attention 系列的第 4 篇。[第 3 篇](../attention-03/index.qmd)推出了 Gated DeltaNet [@yang2025gated] 的分块算法，[附录](../attention-03/index.qmd#sec-appendix-fla)里从 fla 的串行 kernel 看了 $d_k \le 256$ 这个限制从哪里来。这一篇把视角放大到整个算子：一次前向和反向，fla 一共调用了哪些 kernel，每个 kernel 为什么长这样。
+
+如果你发现文中有错误或不准确的地方，欢迎在文末的评论区指出。
+:::
+
+::: {.callout-tip}
+## 阅读建议
+- 记号沿用第 3 篇：状态 $S$ 是 $d_k \times d_v$ 的矩阵，一块里的 $C$ 个词按行堆成 $Q, K, V$；$\gamma$ 是块内的累积衰减，$\Gamma$ 是带因果掩码的衰减矩阵。fla 代码里的名字和这些记号的对应关系见 @tbl-names。
+- 读的代码是 fla [@yang2024fla] 的 commit [`399504c`](https://github.com/fla-org/flash-linear-attention/tree/399504c60f865e8fb76c949eeb869cab9d3a676d)（2026-11-26）。文中只写文件名和函数名，代码片段都做了简化。
+- 这一篇不逐行讲代码，而是按我读代码时遇到的问题来组织。标着「问题」的折叠框是我自己卡住过的地方，大家如果感兴趣的话先想一想再展开🙂。
+- 文中的时间都来自同一个配置，见[「实测」一节](#sec-profile)。
+:::
+
+## 为什么我要读 kernel
+
+第 3 篇的算法只有几个公式。真正要在 GPU 上跑起来，还要做很多决定：哪些步骤放进同一个 kernel，哪些中间结果写回显存，反向怎样拆，exp 怎样才不溢出。这些决定论文里很少写，却决定了速度和显存。而这些是我感兴趣的大模型 infra 的一些工程问题。
+
+我读 fla 的代码时，最大的收获不是某一行代码的写法，而是这些取舍背后的道理。所以这一篇先给一张地图，再按读代码时遇到的问题，一个个地讲代码作者是怎样解决的，最后看实测的时间花在了哪里。
+
+## 代码里的名字
+
+fla 里 Gated DeltaNet 的入口是 `chunk_gated_delta_rule`，它是一个自定义的 `torch.autograd.Function`，前向和反向分别调用 `chunk_gated_delta_rule_fwd` 和 `chunk_gated_delta_rule_bwd`（都在 `fla/ops/gated_delta_rule/chunk.py` 里），由它们依次启动各个 Triton [@tillet2019triton] kernel。代码里的变量名和本系列记号的对应关系如下：
+
+| fla 代码 | 本系列的记号 | 说明 |
+|---|---|---|
+| `BT` | $C$ | 块长，默认 64 |
+| `K`、`V` | $d_k$、$d_v$ | key 和 value 的维度 |
+| `H`、`HV` | — | qk 的头数和 value 的头数，见下面的 GVA |
+| `g` | $\log_2 \gamma$ | 门先在块内累加，再换成以 2 为底的对数 |
+| `A` | $\mathbf{L}^{-1}$ | 第 3 篇的 $T = \mathbf{L}^{-1}\mathrm{diag}(\beta)$，即 `A` 乘上 $\beta$ |
+| `w`、`u` | $W$、$U$ | $W = A\,(\beta \odot \gamma \odot K)$，$U = A\,(\beta \odot V)$ |
+| `h` | $S_{[n]}$ | 每一块**开头**的状态，每块存一份 |
+| `v_new` | $D$ | 修正量 $D = U - W S_{[n]}$ |
+| `scale` | $s$ | $1/\sqrt{d_k}$，乘在 $q$ 上 |
+
+: fla 代码里的名字 {#tbl-names}
+
+**GVA** Qwen3-Next 这样的模型里，value 的头数是 qk 头数的整数倍（16 个 qk 头、32 个 value 头），几个 value 头共用一组 $q, k$。fla 把它叫作 GVA（grouped value attention），kernel 里用 `i_h // (HV // H)` 找到第 `i_h` 个 value 头对应的 qk 头。这一篇实测用的就是这种配置。
+
+## 地图：一次前向和反向经过哪些 kernel {#sec-map}
+
+::: {#fig-dataflow}
+{{< include _fig-dataflow.qmd >}}
+
+一次前向加反向经过的 kernel，按执行顺序排列，数字是每个 kernel 在 GH200 上的实测时间（配置见[「实测」一节](#sec-profile)）。橙色的 kernel 沿着块的方向串行地循环；其余的 kernel 里，每个 program 负责一块、一个头，所有块同时算。实心圆标出的是前向存下来留给反向的张量，空心圆是不存、反向时重算的。
+:::
+
+@tbl-kernels 列出了每个 kernel 算什么，以及它的 grid（一共启动多少个 program，每个 program 负责什么）。其中 $N_T = T / C$ 是块数，$N_V = d_v / B_v$、$N_K = d_k / B_k$ 是 value、key 维度被切成的段数。表里用的是简称，完整的函数名分别是 `chunk_gated_delta_rule_fwd_kkt_solve_kernel`、`recompute_w_u_fwd`、`chunk_gated_delta_rule_fwd_h`、`chunk_fwd_o`、`chunk_bwd_dv_local`、`chunk_gated_delta_rule_bwd_dhu`、`chunk_bwd_dqkwg` 和 `prepare_wy_repr_bwd`，在 `fla/ops/common/` 和 `fla/ops/gated_delta_rule/` 下面。
+
+| kernel | 算什么 | grid | 时间（µs） |
+|---|---|---|---|
+| **前向** | | | |
+| 预处理 | 归一化 $q, k$；门的累积；$\beta$ | | 89 |
+| `kkt_solve` | $\mathbf{L}$ 和 $A = \mathbf{L}^{-1}$ | $(N_T,\ BH_V)$ | 212 |
+| `recompute_w_u` | $W$、$U$ | $(N_T,\ BH_V)$ | 164 |
+| `fwd_h` ⟳ | 逐块：$D$、$S_{[n+1]}$，存下 $h$ | $(N_V B H_V)$ | 234 |
+| `chunk_fwd_o` | $O$ | $(N_V N_T,\ BH_V)$ | 268 |
+| **反向** | | | |
+| 重算 ⟳ | 重算 $W, U, h, D$ | 同上 | 394 |
+| `dv_local` | $dD$ 的块内部分 | $(N_T,\ BH_V)$ | 131 |
+| `bwd_dhu` ⟳ | 逐块反向：$dS$、$dD$ | $(N_V B H_V)$ | 436 |
+| `dqkwg` | $dQ, dK, dW, dg$ | $(N_K N_T,\ BH_V)$ | 1037 |
+| `wy_bwd` | 经过 $A$ 的 $dK, dV, d\beta, dg$ | $(N_T,\ BH_V)$ | 524 |
+| 收尾 | GVA 求和、梯度累加、门和 l2norm 的反向等 | | 641 |
+
+: 一次前向和反向经过的 kernel。⟳ 表示 program 里沿着全部 $N_T$ 块串行循环；kkt 一行包含把 $A$ 清零的 21 µs {#tbl-kernels}
+
+从这张表可以先看出两件事：
+
+- **串行的 kernel 只有两个**：前向的 `fwd_h` 和反向的 `bwd_dhu`（`fwd_h` 在反向里还要再跑一遍）。它们的 grid 里没有 $N_T$，每个 program 要自己沿着块循环；其余的 kernel 都是一块一个 program。
+- **时间大头在反向**（约 3.16 ms，前向约 0.97 ms），而最慢的单个 kernel 是并行的 `dqkwg`，不是串行的 kernel。
+
+## 前向：为什么拆成这几个 kernel {#sec-fwd}
+
+### 串行的 kernel 只做必须串行的事
+
+第 3 篇的三步算法里，只有第 2 步必须按块的顺序走：
+
+$$
+D = U - W S_{[n]}, \qquad S_{[n+1]} = \gamma_C\, S_{[n]} + \tilde K^\top D, \qquad \tilde K = (\gamma_C / \gamma) \odot K .
+$$
+
+记 $P = QK^\top \odot \Gamma$，它是块内的 $C \times C$ 注意力矩阵，带衰减和因果掩码，不含 $s$。输出 $O_{[n]} = s\,(\gamma \odot Q)\, S_{[n]} + s\,P D$ 只依赖 $S_{[n]}$ 和 $D$，完全可以在同一个循环里顺手算掉。`fwd_h` 却没有这样做：它把每一块**开头**的状态写回显存（`h`，每块一份），循环里只算 $D$ 和下一块的状态；输出交给后面完全并行的 `chunk_fwd_o`。
+
+我的理解是两个原因：
+
+- **并行度**。串行 kernel 的 grid 是 $N_V \cdot B \cdot H_V$，这个配置下只有几百个 program（GH200 有 132 个 SM），每个 program 还要顺序地走完 64 块。`chunk_fwd_o` 的 grid 多了一个 $N_T$，每个 program 只算一块。
+- **关键路径**。输出要用块内的 $C \times C$ 矩阵 $P$。放进串行循环，每一块就多一次矩阵乘法，而串行循环里每多一步，整条序列都要多等一步。
+
+代价是显存带宽：`h` 在这个配置下有 256 MiB，`fwd_h` 写一遍，`chunk_fwd_o` 读一遍，按 4 TB/s 算，一共约 134 µs。这是用带宽换并行度。而且反向本来就需要每块开头的状态（下面会看到），存成快照也方便反向重用同一套代码。
+
+### kernel 的边界就是全局同步
+
+[第 3 篇的概念框](../attention-03/index.qmd#sec-appendix-fla)提到，同一个 kernel 里的 program 之间不能同步。`chunk_fwd_o` 算第 $n$ 块，要用 `fwd_h` 在第 $n$ 步写出的 $S_{[n]}$，两者不在同一个 program 里；最简单的同步方式，就是等前一个 kernel 全部结束。反向里也一样：`dqkwg` 要用 `bwd_dhu` 写出的状态梯度。
+
+反过来，没有跨 program 依赖的步骤，原则上可以放进一个 kernel。fla 的确把构造 $\mathbf{L}$ 和求逆融合成了一个 kernel（`chunk_gated_delta_rule_fwd_kkt_solve_kernel`），但 $W$、$U$ 还是单独的 `recompute_w_u_fwd`，虽然它们的 grid 一模一样。从反向的代码看，原因是**重用**：反向不存 $W$、$U$，而是用存下的 $A$ 调同一个 `recompute_w_u_fwd` 重算一遍（162 µs），不用把求逆也重做一遍（212 µs）。
+
+::: {.callout-note collapse="true"}
+## 问题：融合的 kkt + 求逆 kernel 在 fla 中的使用条件 ？
+它在一个 program 里算完一整块（64 个词）的 $\mathbf{L}$ 和 $\mathbf{L}^{-1}$：把 64 × 64 的矩阵切成 16 × 16 的小块，循环 $d_k$ 累加对角块和下三角的块，再在寄存器里做前向代入。源码里的注释说，这个 kernel 要在整个 $d_k$ 循环里一直留着十个 16 × 16 的 fp32 累加器，在 NVIDIA 的卡上放得下，在 Intel 的 GPU 上会溢出，所以 Intel 上改走不融合的两个 kernel（`chunk_scaled_dot_kkt_fwd` 和 `solve_tril`），反而快 2.3 到 3.0 倍。另外，融合的版本只在块长为 64 时使用。
+:::
+
+::: {.callout-note collapse="true"}
+## 问题：现在的 fla 还是这样拆吗？
+不是了。本文读的是 `399504c`；之后 fla 在 [#1932](https://github.com/fla-org/flash-linear-attention/pull/1932)（2026-12-02）把 $W$、$U$ 融进了前向。块长为 64 时（Intel 除外），前向现在是两个 kernel：
+
+- `chunk_gated_delta_rule_fwd_kernel_intra_sub_chunk` 求出 $\mathbf{L}^{-1}$ 的两个 32 × 32 对角块；
+- `chunk_gated_delta_rule_fwd_kernel_inter_solve` 补上左下角的 32 × 32 块，写出 $A$，然后在同一个 program 里直接用寄存器里的 $A$ 算 $W$、$U$，不用再从显存读一遍 $A$。
+
+反向没有变，还是用存下的 $A$ 调单独的 $W$、$U$ kernel 重算（它改名成了 `chunk_gated_delta_rule_fwd_wy`）。所以「重用」解释的是单独的 $W$、$U$ kernel 为什么还留着，而不是前向为什么不能融合。代价是同一段计算有了两份实现，必须保持数值一致：#1932 里专门有一个提交，让融合版本的缩放顺序和 `recompute_w_u_fwd` 对齐。
+
+KDA 在 [#1947](https://github.com/fla-org/flash-linear-attention/pull/1947)（2026-12-03）里也加了同样的融合，但只在块数较少、$d_k \le 128$ 等条件下启用，其他情况仍走拆开的 kernel。在 `safe_gate` 打开、$d_k \le 64$、块数更少的时候，它更进一步，把 gate 的累加、构造 $\mathbf{L}$、求逆和算 $W$、$U$ 全放进一个 kernel。
+:::
+
+## 反向从哪里开始 {#sec-bwd}
+
+第 3 篇只推了前向。读反向之前，我在想哪些量在块与块之间传递？前向里只有状态 $S$ 跨块，所以反向里也只有它的梯度 $dS$ 需要逐块往回传，其余的梯度都可以在每一块里各自算。
+
+把一块的前向写完整（$s$ 是 `scale`，$P = QK^\top \odot \Gamma$）：
+
+$$
+\begin{aligned}
+D &= U - W S_{[n]}, \\
+O_{[n]} &= s\,(\gamma \odot Q)\, S_{[n]} + s\,P D, \\
+S_{[n+1]} &= \gamma_C\, S_{[n]} + \tilde K^\top D .
+\end{aligned}
+$$
+
+已知 $dO_{[n]}$ 和后一块传回来的 $dS_{[n+1]}$，链式法则给出：
+
+$$
+\begin{aligned}
+dD &= \tilde K\, dS_{[n+1]} + s\,P^\top dO_{[n]}, \\
+dS_{[n]} &= \gamma_C\, dS_{[n+1]} + s\,(\gamma \odot Q)^\top dO_{[n]} - W^\top dD .
+\end{aligned}
+$$ {#eq-bwd-state}
+
+$D$ 出现在输出和下一块的状态里，所以 $dD$ 有两项；$S_{[n]}$ 出现在三处（直接衰减到下一块、读给输出、算 $D$），所以 $dS_{[n]}$ 有三项。
+
+对应到 kernel：$dD$ 的第二项不依赖 $dS$，由并行的 `chunk_bwd_dv_local` 先算好；剩下的部分在 `bwd_dhu` 里从最后一块往前循环。代码里，$dD$ 叫 `dv2`，$dS$ 叫 `dh`。
+
+### 稠密的转移矩阵从来不出现
+
+把 $D$ 代进去，前向的状态传递是 $S_{[n+1]} = (\gamma_C I - \tilde K^\top W)\, S_{[n]} + \tilde K^\top U$。括号里是一个 $d_k \times d_k$ 的稠密矩阵，记作 $\mathcal{T}_n$。反向要乘的是它的转置：$\mathcal{T}_n^\top dS_{[n+1]} = \gamma_C\, dS_{[n+1]} - W^\top (\tilde K\, dS_{[n+1]})$。
+
+@eq-bwd-state 正是这样算的：先算 $\tilde K\, dS_{[n+1]}$（$C \times d_v$，它本来就是 $dD$ 的一部分），再左乘 $W^\top$。$d_k \times d_k$ 的矩阵从来不需要构造出来，每一步都是内维度为 $C$ 或 $d_k$ 的矩阵乘法。这就是 WY 表示 [@yang2024parallelizing] 在反向里的好处：前向不用算稠密的连乘，反向也不用。
+
+### `h` 和 `dh` 怎样对齐
+
+`bwd_dhu` 的循环里，每一块先把手里的 $dS$ 存下来，再更新它。所以两份快照的下标是错开的：
+
+- `h[n]` $= S_{[n]}$：第 $n$ 块**读到**的状态；
+- `dh[n]` $= dS_{[n+1]}$：第 $n$ 块**写出**的状态的梯度。
+
+这样错开之后，后面的 kernel 算第 $n$ 块的梯度时，同一个下标 $n$ 就同时拿到了要用的两样东西：$dQ$、$dW$ 要用 $S_{[n]}$，$dK$ 的状态路径要用 $dS_{[n+1]}$（见下一节）。
+
+循环开始时的 $dS$ 是末状态的梯度 `dht`：如果末状态被后面用到（比如推理时接着生成，或者把序列切给多张卡的 context parallel），它就有梯度，否则是 0。循环结束时剩下的 $dS_{[0]}$ 就是初始状态的梯度 `dh0`。
+
+另外，@eq-bwd-state 里没有 $S$ 本身。所以 `bwd_dhu` 的参数里有 `q`、`k`、`w`、`g`、`do`、`dv`，却没有 `h`：传递状态的梯度不需要状态本身。
+
+::: {.callout-note collapse="true"}
+## 问题：$dD$ 的块内部分为什么要单独一个 kernel？
+`bwd_dhu` 的循环里本来就要读 $q$、$k$，看起来顺手就能把 $s\,P^\top dO$ 算掉。我的理解是两个原因：
+
+- 它要用块内的 $C \times C$ 矩阵 $P$，放进串行循环，就是在关键路径上多一次矩阵乘法。
+- `bwd_dhu` 的 grid 把 $d_v$ 切成了 $N_V$ 段，而算 $P$ 里的 $QK^\top$ 要对整个 $d_k$ 求和、和 $d_v$ 无关，放进去就要被 $N_V$ 个 program 各算一遍。
+
+单独的 `chunk_bwd_dv_local` 有 $N_T \cdot B \cdot H_V$ 个 program 同时算，只要 131 µs，`bwd_dhu` 的循环里只需要把它加上。这和前向把输出从 `fwd_h` 里拿出去是同一个思路。
+:::
+
+::: {.callout-note collapse="true"}
+## 问题：`bwd_dhu` 手里已经有 $dS$，为什么不顺便算 $dQ$ 和 $dK$？
+$dK$ 的状态路径是 $D\, dS_{[n+1]}^\top$，要对 $d_v$ 求和；$dQ$ 里的 $dO\, S_{[n]}^\top$ 也要对 $d_v$ 求和，而且要用 $S_{[n]}$。`bwd_dhu` 的每个 program 只有 $d_v$ 的一段，求和要跨 program；它也不读 `h`。所以这些梯度都留给了下一个 kernel，下一节细说。
+:::
+
+## 一个梯度由哪个 kernel 算 {#sec-who}
+
+上面两个问题背后是同一条规则：**一个梯度要对哪个维度求和，决定了它能在哪个 kernel 里算**。那个 kernel 的每个 program，必须拿着这个维度的全部。
+
+| 梯度 | 公式 | 对谁求和 | 在哪里算 |
+|---|---|---|---|
+| $dD$（`dv2`） | $\tilde K\, dS_{[n+1]} + \cdots$ | $d_k$ | `bwd_dhu`：整个 $d_k$ 在一个 program 里，按 $d_v$ 切 |
+| $dQ$ | $s\,\gamma \odot (dO\, S_{[n]}^\top) + (dP \odot \Gamma)\, K$ | $d_v$、$C$ | `dqkwg`：program 里循环 $d_v$ |
+| $dK$ | $(\gamma_C / \gamma) \odot (D\, dS_{[n+1]}^\top) + (dP \odot \Gamma)^\top Q$ | $d_v$、$C$ | `dqkwg` |
+| $dW$ | $-dD\, S_{[n]}^\top$ | $d_v$ | `dqkwg` |
+| 经过 $A$ 的 $dK, dV, d\beta$ | 见下 | $d_k$、$d_v$，再到 $C \times C$ | `prepare_wy_repr_bwd`：先循环 $d_k$，再循环 $d_v$ |
+
+: 每个梯度对哪个维度求和，在哪个 kernel 里算。$dP = s\, dO\, D^\top$ 是 $P$ 的梯度；因为 $P = QK^\top \odot \Gamma$，$dP \odot \Gamma$ 就是 $QK^\top$ 的梯度 {#tbl-reduce}
+
+`dqkwg` 的名字就是它的输出：$dq$、$dk$、$dw$、$dg$。它的 grid 是 $(N_K \cdot N_T,\ B \cdot H_V)$，没有 $N_V$；每个 program 负责一块、一个 value 头，在里面循环 $d_v$，同时累加四个量：
+
+```python
+for i_v in range(tl.cdiv(V, BV)):
+    # 读入这一段 v 维度的 D、dO、dD、S、dS（省略指针）
+    b_ds = tl.dot(b_do, tl.trans(b_v), b_ds)   # dO D^T，乘上 s 就是 dP
+    b_dq = tl.dot(b_do, b_h, b_dq)             # dO S^T
+    b_dk = tl.dot(b_v, b_dh, b_dk)             # D dS^T
+    b_dw = tl.dot(b_dv, b_h, b_dw)             # dD S^T
+```
+
+`b_v` 是 $D$（也就是 `v_new`），`b_dv` 是 $dD$。循环结束后，再乘上各自的衰减，加上块内的部分：$C \times C$ 的 `b_ds` 乘上 $s$ 和 $\Gamma$，变成 $dP \odot \Gamma$，再乘 $K$ 或 $Q$。
+
+**维度被切开时，用部分和。** 如果 $d_k$ 也被切成了 $N_K$ 段，那要对 $d_k$ 求和的 $dg$ 就只能每段先写一份，形状是 $[N_K, \dots]$，回到 Python 里再 `dg.sum(0)`。在 Hopper 上 $d_k = 128$ 时 $B_k = 128$，$N_K = 1$，这一步是空的。GVA 也是同一回事：每个 program 只负责一个 value 头，算出来的 $dq$、$dk$ 形状是 $[B, T, H_V, d_k]$，要把共用同一个 qk 头的几个 value 头加起来，`dq.view(B, T, H, HV // H, K).sum(3)`。
+
+**两个 kernel 都算出了一部分 $dK$。** `dqkwg` 算的是经过输出和状态的部分；$K$ 还通过 $W$ 和 $\mathbf{L}$ 影响结果，这部分在 `prepare_wy_repr_bwd` 里算。最后 `dk.add_(dk2)`，$dg$ 也一样。
+
+### WY 部分：先求 $dA$，再穿过逆矩阵
+
+`prepare_wy_repr_bwd` 的输入是 $dW$（来自 `dqkwg`）和 $dU = dD$（来自 `bwd_dhu`）。由 $W = A\,(\beta \odot \gamma \odot K)$、$U = A\,(\beta \odot V)$：
+
+$$
+dA = dW\,(\beta \odot \gamma \odot K)^\top + dU\,(\beta \odot V)^\top, \qquad
+d\mathbf{L} = -\,A^\top\, dA\, A^\top \ \text{（只取严格下三角）}.
+$$
+
+$\mathbf{L}$ 的对角线固定是 1，上三角固定是 0，只有严格下三角 $\beta_i \Gamma_{ij}\, k_i^\top k_j$ 依赖输入，所以只取这部分。从 $d\mathbf{L}$ 再求出 $dK$ 和 $d\beta$。
+
+::: {.callout-note collapse="true"}
+## 推导：为什么是 $-A^\top dA\, A^\top$
+$A = \mathbf{L}^{-1}$。对 $A \mathbf{L} = I$ 求微分：$\delta A\, \mathbf{L} + A\, \delta \mathbf{L} = 0$，所以 $\delta A = -A\, \delta \mathbf{L}\, A$。损失的变化是
+
+$$
+\langle dA, \delta A \rangle = -\langle dA, A\, \delta\mathbf{L}\, A \rangle = -\langle A^\top dA\, A^\top, \delta \mathbf{L} \rangle ,
+$$
+
+其中 $\langle X, Y \rangle = \sum_{ij} X_{ij} Y_{ij}$，最后一步用了 $\langle X, AYB \rangle = \langle A^\top X B^\top, Y \rangle$。所以 $d\mathbf{L} = -A^\top dA\, A^\top$。代码里 `b_A` 读进来时就是转置过的，`tl.dot(b_dA, b_A)` 和随后的 `tl.dot(b_A, b_dA)` 分别乘上右边和左边的 $A^\top$。
+:::
+
+### 门的梯度：被缩放的输入，乘以它的梯度
+
+$dg$ 的代码如下：
+
+```python
+b_dg = tl.sum(b_dq * b_q, axis=1) - tl.sum(b_dk * b_k, axis=1)
+b_dg = tl.where(o_t < last, b_dg, b_dg + b_dg_last)   # 只有最后一行加上 dg_last
+```
+
+它背后是一条简单的规则：如果 $y = x\, e^{a}$，那么
+
+$$
+\frac{\partial \mathcal{L}}{\partial a} = dy \cdot y = x \cdot dx, \qquad dx = \frac{\partial \mathcal{L}}{\partial x} = dy \cdot e^{a} .
+$$
+
+也就是说，**门的梯度 = 被它缩放的那个输入 × 那个输入的梯度**，只要这个梯度已经包含了门的因子。
+
+把这条规则用到每一处出现 $\gamma$ 的地方（记 $a_i = \log \gamma_i$，$dq_i$、$dk_i$ 是两条路径加起来的总梯度）：
+
+- $q_i$ 出现在两处：读旧状态时乘 $\gamma_i$，块内注意力里乘 $\Gamma_{ij} = \gamma_i / \gamma_j$。两处的 $a_i$ 都带正号，合起来就是 $+\,q_i \cdot dq_i$。
+- $k_j$ 也出现在两处：块内注意力里除以 $\gamma_j$，写进下一块的状态时乘 $\gamma_C / \gamma_j$。两处的 $a_j$ 都带负号，合起来就是 $-\,k_j \cdot dk_j$。
+- $a_C$ 还以正号出现在 $\gamma_C / \gamma_j$ 的分子上，以及旧状态的衰减 $\gamma_C S_{[n]}$ 里。这两项只加在最后一行上：$\sum_j k_j \cdot dk_j^{\text{状态}} + \gamma_C \langle S_{[n]}, dS_{[n+1]} \rangle$，就是代码里的 `b_dg_last`。
+
+WY 那边同理：$\Gamma$ 出现在 $\mathbf{L}$ 里，每个位置 $(i, j)$ 的「梯度 × 值」加到第 $i$ 行、从第 $j$ 行减掉，于是 `prepare_wy_repr_bwd` 里有一行 `tl.sum(b_AdA, axis=1) - tl.sum(b_AdA, axis=0)`，「行减列」；$W$ 里的 $\gamma$ 再贡献一项。（我知道这里可能有点抽象，但发挥你的想象力 :) ）
+
+这些 $dg$ 是对**块内累积**的 $\log \gamma$ 求的。每个词自己的门，对它后面同一块里所有词的累积量都有贡献，所以最后还要在块内做一次反向的累加（从后往前的 cumsum）。fla 把它放在单独的 kernel `chunk_local_cumsum(..., reverse=True)` 里，代码注释说是为了绕开 Triton 编译器的一个问题。最后，门本身是 $-e^{A_{\log}} \cdot \mathrm{softplus}(x + b)$，`gdn_gate_bwd` 用 softplus 的导数 sigmoid 求出 $x$、$A_{\log}$ 和 $b$ 的梯度。
+
+## 存什么，重算什么 {#sec-memory}
+
+前向结束时，哪些中间结果留到反向？@tbl-memory 列出了这个配置下一层的情况。
+
+| 张量 | 形状 | 大小 | 前向之后 |
+|---|---|---|---|
+| 归一化后的 $q$、$k$ | $B \times T \times H \times d_k$，各一份 | 64 + 64 MiB | 存 |
+| $A = \mathbf{L}^{-1}$ | $B \times T \times H_V \times C$ | 64 MiB | 存 |
+| 归一化的系数、$g$、$\beta$ | | 6 MiB | 存 |
+| $h$（每块开头的状态） | $B \times N_T \times H_V \times d_k \times d_v$ | 256 MiB | 重算 |
+| $D$（`v_new`） | $B \times T \times H_V \times d_v$ | 128 MiB | 重算 |
+| $W$、$U$ | $B \times T \times H_V \times d_k$（$d_v$） | 128 + 128 MiB | 重算 |
+
+: 一层的中间结果（bf16，配置见[「实测」一节](#sec-profile)） {#tbl-memory}
+
+前向新分配、留到反向的一共 198 MiB（输入的 $v$ 等本来就在，不算）；不存的 640 MiB，反向时花 394 µs 重算。24 层的模型，如果全部存下来，要多占约 15 GiB。
+
+为什么偏偏存 $A$、重算 $h$？比较一下「每省 1 MiB 显存要多花多少时间」：
+
+- 重算 $h$、$D$、$W$、$U$：394 µs 省下 640 MiB，约 0.6 µs / MiB；
+- 重算 $A$：212 µs 省下 64 MiB，约 3.3 µs / MiB。
+
+$A$ 每块只有 $C \times C$ 个数，摊到每个词是 $C = 64$ 个，存起来便宜；但重算要做前向代入，贵。$h$ 摊到每个词是 $d_k d_v / C = 256$ 个数，存起来贵；重算只是一遍矩阵乘法的循环。存小而贵的，重算大而便宜的：FlashAttention 在反向里重算注意力矩阵 [@dao2022flashattention]，以及更一般的梯度检查点 [@chen2016training]，都是同一个思路。
+
+用 PyTorch 的显存快照看，这个配置下前向的峰值是 966 MiB，反向的峰值是 1932 MiB，出现在 `prepare_wy_repr_bwd` 末尾的 GVA 求和：这时每个 value 头各一份的梯度和求和后的结果同时在显存里。
+
+存下的 198 MiB 里，归一化后的 $q$、$k$ 占了 65%。l2norm 的反向要用到归一化后的向量和归一化的系数，所以要存。如果外层的计算图本来就存着归一化之前的 $q$、$k$，也可以只存系数、反向时再归一化一次 （这是我想的一种可能的方案）。
+
+## exp 怎样不溢出 {#sec-exp}
+
+第 3 篇[「怎样算 $\Gamma$ 才安全」](../attention-03/index.qmd#怎样算-gamma-才安全)一节讲过原理：不把衰减拆到 $q$、$k$ 两边（$1/\gamma_i$ 会溢出），而是先算普通的 $QK^\top$，再乘上 $C \times C$ 的 $\Gamma$。读代码时，又看到了三个细节。
+
+**以 2 为底。** `g` 存的是 $\log_2 \gamma$，所有的衰减都用 `exp2` 算回来。三种因子里，$\gamma_i = 2^{g_i}$ 和 $\gamma_C / \gamma_i = 2^{g_C - g_i}$ 的指数都不超过 0，直接乘；只有 $\Gamma_{ij} = 2^{g_i - g_j}$ 要求 $i \ge j$。
+
+**整个矩阵都算 exp，再用 `where` 挑。** fla 并没有「只在下三角里算」：它对整个 $C \times C$ 矩阵都算 `exp2(g_i - g_j)`，上三角的指数为正，可能溢出成 inf，然后用 `tl.where` 换成 0：
+
+```python
+b_ds = tl.where(m_A, b_ds * exp2(b_g[:, None] - b_g[None, :]), 0) * scale
+```
+
+这里必须用 `where`，不能乘一个 0/1 的掩码：上三角可能已经是 inf，而 inf × 0 = NaN。`where` 只是挑选，被丢掉的那一边是不是 inf 都没关系。会不会真的溢出？比如每个词的门 $\alpha = e^{-2}$，以 2 为底的对数约是 $-2.9$，一块 64 个词累积到约 $-185$，$2^{185}$ 远远超过 fp32 的上限（约 $2^{128}$）。
+
+**$\ln 2$ 去哪了？** 前向把门的累加乘上 $1 / \ln 2$（代码里的 `RCP_LN2`），换成以 2 为底。按理说 $\frac{d}{dg} 2^{g} = \ln 2 \cdot 2^{g}$，反向的 kernel 都该乘一个 $\ln 2$；而 $g$ 是门的累加乘上 $1/\ln 2$ 得到的，链式法则走到这一步，又要乘一个 $1/\ln 2$。两者正好抵消，所以反向的 kernel 里一个 $\ln 2$ 都看不到。
+
+标量门让这一切都很便宜：$\Gamma$ 只是一个 $C \times C$ 的矩阵，等 `tl.dot` 算完再乘上去就行。如果门是按维度的，$\Gamma$ 就变成了 $C \times C \times d_k$，没法在矩阵乘法之后再乘，这正是下一篇 KDA 要解决的问题。
+
+## 什么时候需要 barrier {#sec-barrier}
+
+读 `prepare_wy_repr_bwd` 时，我在循环中间看到一行 `tl.debug_barrier()`，一开始不明白它为什么在那里。简化后的结构是这样的：
+
+```python
+for i_k in range(tl.cdiv(K, BK)):      # 第一遍：经过 W 的那部分 dk，累加 dA
+    ...
+    tl.store(p_dk, b_dk)               # 先写到显存
+for i_v in range(tl.cdiv(V, BV)):      # 经过 U 的部分：dv、dβ，继续累加 dA
+    ...
+b_dA = ...                             # dL = -A^T dA A^T，要等上面两个循环都走完
+tl.debug_barrier()
+for i_k in range(tl.cdiv(K, BK)):      # 第二遍：经过 L 的那部分 dk
+    ...
+    b_dk += tl.load(p_dk)              # 读回第一遍写的，加起来
+    tl.store(p_dk, b_dk)
+```
+
+$dK$ 有两部分：经过 $W$ 的那部分在第一遍循环里就能算出来；经过 $\mathbf{L}$ 的那部分要用 $d\mathbf{L}$，而 $d\mathbf{L}$ 要等 $d_k$ 和 $d_v$ 两个循环都走完。第一遍的结果要留到第二遍，可 Triton 没法把「每一段 $d_k$ 一个寄存器张量」存成一个列表、再用循环变量去取（这和第 3 篇附录里 `b_h1` 到 `b_h4` 要手写是同一个限制），所以先写回显存，第二遍再读回来。
+
+问题在于，一个张量的元素是按布局分给 program 里各个线程的，写的时候和读的时候，布局不一定相同：第一遍里线程 A 写的元素，第二遍可能由线程 B 来读。如果 B 跑得比 A 快，就会读到旧值。**`tl.debug_barrier()` 让 program 里的所有线程都走到这里再继续，相当于 CUDA 的 `__syncthreads()`，并保证之前写的数据对同一个 program 里的其他线程可见。**
+
+所以在 Triton 里，**一个 program 读回自己写到显存的数据时，要手动加 barrier**。共享内存不用操心：它由编译器管理，需要的同步编译器自己会加。
+
+`dqkwg` 里也有一行 `tl.debug_barrier()`，但它前后并没有读回自己写的数据，我没有找到加它的原因。KDA 对应的 kernel 里也有一个，在下一篇会和大家分享介绍。
+
+## 实测：时间花在哪里 {#sec-profile}
+
+配置：一张 GH200（96 GB HBM3，带宽 4 TB/s），Triton 3.9.0，fla commit `399504c`，Triton 后端。$B = 4$，$T = 4096$，16 个 qk 头、32 个 value 头，$d_k = d_v = 128$，$C = 64$，bf16。用 `torch.profiler` 记录一次前向加反向，按 kernel 名字汇总 GPU 上的时间。
+
+| 部分 | kernel | 时间（µs） | 占比 |
+|---|---|---|---|
+| 前向 | 预处理（l2norm、门、$\beta$） | 89 | 2.2% |
+| | kkt + 求逆（含清零 21） | 212 | 5.1% |
+| | `recompute_w_u` | 164 | 4.0% |
+| | `fwd_h` ⟳ | 234 | 5.7% |
+| | `chunk_fwd_o` | 268 | 6.5% |
+| 反向 | 重算 `recompute_w_u` + `fwd_h` ⟳ | 394 | 9.5% |
+| | `dv_local` | 131 | 3.2% |
+| | `bwd_dhu` ⟳ | 436 | 10.6% |
+| | `dqkwg` | 1037 | 25.1% |
+| | `prepare_wy_repr_bwd` | 524 | 12.7% |
+| | GVA 求和（3 次） | 425 | 10.3% |
+| | 其余（l2norm 反向 112，`dk.add_` 52，等等） | 216 | 5.2% |
+| 合计 | | 4131 | 100% |
+
+: 一次前向加反向的 kernel 时间（⟳ 表示串行的 kernel） {#tbl-profile}
+
+kernel 时间之和占实测时间的 97%（只有前向，实测 0.99 ms）到 99%（前向加反向，实测 4.16 ms），启动 kernel 的开销可以忽略。
+
+### 串行的部分只占 22%
+
+三遍串行（前向、重算、反向）一共 901 µs。这个配置下，串行 kernel 的 grid 是 $N_V \cdot B \cdot H_V$，$B_v$ 取 32 或 64，一共 256 或 512 个 program，比 SM 的个数（132）多。CUDA 并不保证 program 均匀地分到每个 SM 上，一个 SM 也可以同时跑好几个 program；实际的调度器一般会先把 program 摊开，所以多数 SM 能分到一到几个，只是负载不完全均匀。batch 更小、头更少时，串行 kernel 的 program 数会少于 SM 数，这时必然有 SM 空着，这个比例应该会上升。
+
+### 最慢的 `dqkwg` 只用了 39% 的带宽
+
+`dqkwg` 一个 kernel 就占了 25%。我用 roofline 模型 [@williams2009roofline] 估一下它的下限。每个 program（一块、一个 value 头）：
+
+- 读：$q, k, D, dO, dD$ 各 $64 \times 128$，共 $5 \times 16$ KiB；$S, dS$ 各 $128 \times 128$，共 $2 \times 32$ KiB；
+- 写：$dq, dk, dw$，共 $3 \times 16$ KiB；
+- 合计 192 KiB；计算是 6 次矩阵乘法，约 9.4 MFLOP。
+
+算术强度约 48 FLOP/B，远低于 GH200 的拐点（989 TFLOPS / 4 TB/s ≈ 247 FLOP/B），所以它受带宽限制。整个 kernel 一共要搬约 1.5 GiB，按 4 TB/s 算至少要 400 µs；实测 1037 µs，只用了约 39% 的带宽。
+
+
+::: {.callout-note collapse="true"}
+## 概念：roofline 模型
+一个 kernel 的时间至少是两个下限中较大的那个：
+
+- 计算的下限：FLOP 数 ÷ 峰值算力（GH200 的 bf16 约 989 TFLOPS）；
+- 搬运的下限：搬运的字节数 ÷ 显存带宽（4 TB/s）。
+
+两者之比，FLOP 数 ÷ 字节数，叫**算术强度**。它低于 989 / 4 ≈ 247 FLOP/B 时，搬数据比算更慢，kernel 受带宽限制；高于它时，受算力限制。线性 attention 的大部分 kernel 都是 $C \times d$ 规模的小矩阵乘法，算术强度不高，通常受带宽限制。
+:::
+
+### GVA 求和占了 10%
+
+fla 的 kernel 都按 value 头来组织：每个 program 只负责一个 value 头，所以 $dq$、$dk$ 先按 32 个 value 头各算一份，形状是 $[B, T, H_V, d_k]$，再把共用同一个 qk 头的两份加起来（见[「一个梯度由哪个 kernel 算」](#sec-who)）。这样的求和一共三次（`chunk_bwd_dqkwg` 末尾的 $dq$、$dk$，`prepare_wy_repr_bwd` 末尾的 $dk$），合计 425 µs，占前向加反向的 10%。
+
+## 小结
+
+读完 fla 的 Gated DeltaNet，有几个可能对大家有帮助的算子设计的经验分享给大家：
+
+- **串行的 kernel 只做必须串行的事**。把每块开头的状态写出来，输出和大部分梯度就都能并行地算。
+- **kernel 的边界就是全局同步**。跨 program 的依赖，靠拆成两个 kernel 来解决。
+- **梯度对哪个维度求和，决定它在哪个 kernel 里算**。维度被切开时，先写部分和，再加起来。
+- **存小而贵的，重算大而便宜的**：比如 GDN 中存 $A$，重算 $h$、$D$、$W$、$U$。
+- **exp 放在以 2 为底的对数域里**，因子都不超过 1；会超过 1 的位置用 `where` 丢掉，不乘掩码。
+- **program 读回自己写到显存的数据时，才需要手动 barrier**。
+- **实测**：时间的大头不在串行 kernel，而在带宽没有用满的 `dqkwg` 和 GVA 求和。
+
+## 下一篇：KDA
+
+Kimi Linear 的 KDA [@kimi2025linear] 把 Gated DeltaNet 的标量门换成了按维度的门。这一篇的很多做法，到了 KDA 都要改：$\Gamma$ 变成 $C \times C \times d_k$，不能在矩阵乘法之后再乘，要像 GLA 那样做二级分块；构造 $\mathbf{L}$ 和算输出要用两个不同的 $C \times C$ 矩阵，两个都要存；反向里，`dqkwg` 和 WY 反向被合成了一个 kernel，$dW$ 不用再写回显存。刚好我在看 fla 的时候把对应的算子实现也研究了下，下一篇与大家分享。
+
+## 参考文献
+
+::: {#refs}
+:::

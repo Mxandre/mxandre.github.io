@@ -22,6 +22,7 @@
 
 | 时间 | 文章 |
 |---|---|
+| 2026-12 | [让 Attention 更快（4）：读 fla 的 Gated DeltaNet kernel](https://mxandre.github.io/posts/attention-04/) |
 | 2026-11 | [让 Attention 更快（3）：门控和 Delta Rule 怎样并行训练](https://mxandre.github.io/posts/attention-03/) |
 | 2026-11 | [让 Attention 更快（2）：Linear Attention 如何管理记忆](https://mxandre.github.io/posts/attention-02/) |
 | 2026-11 | [Async TP 拆解（2）：融合算子里到底发生了什么](https://mxandre.github.io/posts/async-tp-2/) |
@@ -46,6 +47,7 @@ Posts are mainly written in Chinese; some have English versions. If you spot a m
 
 | Date | Post |
 |---|---|
+| 2026-12 | [Making Attention Faster (4): Reading fla's Gated DeltaNet Kernels](https://mxandre.github.io/posts/attention-04/en.html) |
 | 2026-11 | [Making Attention Faster (3): Training Gates and the Delta Rule in Parallel](https://mxandre.github.io/posts/attention-03/en.html) |
 | 2026-11 | [Making Attention Faster (2): How Linear Attention Manages Its Memory](https://mxandre.github.io/posts/attention-02/en.html) |
 | 2026-11 | [Inside Async TP (2): What Actually Happens Inside the Fused Operators](https://mxandre.github.io/posts/async-tp-2/en.html) |
